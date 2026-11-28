@@ -219,7 +219,10 @@ const usage = () => `Usage:
                 file after the send cannot dangle it. A relative PATH resolves
                 against your cwd and must exist and be readable. An ack proves
                 the row was queued and taken, never that the recipient has read
-                the note. For a short message, --text carries it inline. A
+                the note. An OpenCode seat, which takes multi-line text through
+                its server, is sent the note itself instead when the file is at
+                most 8 KB (a path footer names the copy); a larger file there
+                keeps the pointer. For a short message, --text carries it inline. A
                 multi-line --text reaches a mailbox consumer whole; on the kitty
                 fallback, which types one line, it is written to a note in the
                 same dir and sent as --file.
@@ -236,7 +239,8 @@ const usage = () => `Usage:
         started (its verdict lands in the queue log), or kitty-send sent it
         and could not prove it
     8   pending in the target's steering queue until the tool boundary, not
-        lost; do not resend
+        lost; do not resend (an OpenCode seat whose server still holds the
+        steer in the session's inbox: the agent has not read it yet)
     10  typed but not proven submitted (kitty-send reached the window, no
         session row proves submission): look at the window, never resend blind
     16  typed, not proven submitted: a slash command still sits in the composer
@@ -358,6 +362,11 @@ const kittyQueueLog = (target) => {
 // the target reads itself); the mailbox text carries the same note so the
 // recipient behaves identically whichever transport delivers it.
 const senderLabel = () => process.env.AGENT_SWITCHBOARD_SENDER ?? 'another agent session';
+// An OpenCode seat is reached through its server, which takes multi-line text,
+// so a short --file goes there as the note itself. A pointer delivered in a
+// batch with other messages was read as the next message's content and the
+// file never opened (2026-11-28). Larger files keep the pointer.
+const INLINE_NOTE_MAX_BYTES = 8 * 1024;
 const fileNote = (file) =>
   `Note from ${senderLabel()}: read ${file}, ` +
   `a note written for you, and act on what it says. Use absolute paths and 'git -C <dir> ...'; do NOT rely on 'cd'.`;
@@ -753,6 +762,9 @@ const main = (argv) => {
   // refused send leaves none.
   let pendingRowId = null;
   let copyBytes = null;
+  // The file's own text when it is short enough to travel in the body of a
+  // server prompt (see deliverThroughServer); null otherwise.
+  let inlineNote = null;
   if (file != null) {
     // A relative path means the caller's cwd, not the recipient's: resolve it here.
     const source = path.resolve(file);
@@ -768,6 +780,11 @@ const main = (argv) => {
     pendingRowId = randomUUID();
     file = path.join(notesDir(), `${pendingRowId}.md`);
     text = `${fileNote(file)} Message id: ${pendingRowId}. Source: ${source}.`;
+    if (copyBytes.length <= INLINE_NOTE_MAX_BYTES && !copyBytes.includes(0)) {
+      inlineNote = `Note from ${senderLabel()}, sent as a file; its text follows. Use absolute paths and 'git -C <dir> ...'; do NOT rely on 'cd'.\n\n` +
+        `${copyBytes.toString('utf8').replace(/\s+$/, '')}\n\n` +
+        `(The same note is on disk at ${file}. Message id: ${pendingRowId}. Source: ${source}.)`;
+    }
   }
   const ensureCopy = () => {
     if (copyBytes == null) return;
@@ -1200,15 +1217,22 @@ const main = (argv) => {
     // Always steer. The server's `queue` delivery waits for the end of the
     // current work, and a seat looping inside one turn (the supervisor's merge
     // queue) never ends it: 18 notes sat queued that way on 2026-11-28. A steer
-    // is delivered before the agent's next model call, mid-work. `--drain` also
-    // folds any backlog the inbox still holds into one combined note, each
+    // is delivered before the agent's next model call, which is at the next
+    // tool boundary: it cannot land inside a running tool call (a 40-minute
+    // push wait held one for 40 minutes), so a steer the session has not
+    // consumed yet is reported as queued, exit 8, not as delivered. `--drain`
+    // also folds any backlog the inbox still holds into one combined note, each
     // note with the time it was queued, so a long backlog is one interruption.
     const delivery = 'steer';
+    // A short --file travels as the note itself (the copy is written first, so
+    // the footer's path exists); a larger file or a NUL byte keeps the pointer.
+    if (inlineNote != null) ensureCopy();
+    const postText = inlineNote ?? text;
     const budget = opencodeBudgetMs();
     const args = [opencodePrompt(), 'send', '--session', recipient.sessionId, '--delivery', delivery, '--drain', '--timeout', String(budget)];
     if (recipient.cwd) args.push('--directory', recipient.cwd);
     if (recipient.pid != null) args.push('--pid', String(recipient.pid));
-    const r = spawnSync(process.execPath, args, { input: text, encoding: 'utf8', timeout: opencodeSpawnTimeoutMs(budget) });
+    const r = spawnSync(process.execPath, args, { input: postText, encoding: 'utf8', timeout: opencodeSpawnTimeoutMs(budget) });
     // The output is a stream: the entry prints an `accepted` line the moment
     // the server takes the prompt, then its final answer. If this process is
     // killed between them (a slow read-back against a fixed spawn bound), the
@@ -1234,8 +1258,19 @@ const main = (argv) => {
     if (answer.ok === true && typeof answer.messageId === 'string') {
       const from = recipientKey({ cwd: process.cwd(), sessionId: process.env.CLAUDE_CODE_SESSION_ID ?? null });
       const row = recordApiDelivery({
-        to: recipient.key, from, priority, text, topic, id: takeRowId(), delivery, messageId: answer.messageId,
+        to: recipient.key, from, priority, text: postText, topic, id: takeRowId(), delivery, messageId: answer.messageId,
       });
+      // The row is closed either way (the server has the text); only the
+      // verdict differs. An item the session has not consumed is still in its
+      // inbox: queued, not read.
+      if (answer.proof === 'inbox') {
+        const since = answer.queuedAt ? `queued ${answer.queuedAt}` : 'queued just now';
+        verdict(
+          `agent-send: queued in ${to}'s steering inbox until its current tool call ends (${since}); not lost, do not resend (message ${answer.messageId}, ${delivery}; id ${row.id}; exit 8)\n`,
+          `agent-send: queued for ${to}: POST /api/session/${recipient.sessionId}/prompt with delivery ${delivery} in ${recipient.cwd ?? '(no directory)'}, message ${answer.messageId} is still in the session's inbox (${since}), so the agent has not read it; a steer lands at the next tool boundary; row ${row.id} in ${mailboxPath(recipient.key)} is closed as api, not lost, do not resend (exit 8)\n`,
+        );
+        process.exit(8);
+      }
       verdict(
         `agent-send: delivered to ${to} through its OpenCode server (message ${answer.messageId}, ${delivery}; id ${row.id}; exit 0)\n`,
         `agent-send: delivered to ${to}: POST /api/session/${recipient.sessionId}/prompt with delivery ${delivery} in ${recipient.cwd ?? '(no directory)'}, message ${answer.messageId} read back from the server; row ${row.id} in ${mailboxPath(recipient.key)} is closed as api (exit 0)\n`,

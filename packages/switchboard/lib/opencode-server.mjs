@@ -380,7 +380,8 @@ const provePromptItem = async ({ service, sessionId, messageId, deadline, what =
 // then see that the text is already in, and record it as unproven instead of
 // delivering it again.
 //
-// Answers: {ok: true, messageId, delivery, directory, server, proof} on proof;
+// Answers: {ok: true, messageId, delivery, directory, server, proof, queuedAt?} on proof
+// (`proof: 'inbox'` means the session has NOT consumed the item yet);
 // {ok: false, code: 'unproven', messageId, why} when the prompt was accepted
 // but neither the inbox nor the message log has it (the caller must not resend
 // blind); otherwise the requestJson failure of the registry server, untouched.
@@ -445,7 +446,11 @@ export const deliverPrompt = async ({
 
   const proof = await provePromptItem({ service: chosen, sessionId, messageId, deadline: startedAt + timeoutMs });
   if (!proof.ok) return proof;
-  return { ok: true, messageId, delivery, directory, server: chosen.url, proof: proof.proof, ...(proof.message ? { message: proof.message } : {}) };
+  // When the server stamped the item, the time it was queued: a caller that
+  // reports "queued, not read yet" says since when.
+  const created = sent.data?.data?.time?.created;
+  const queuedAt = Number.isFinite(created) ? new Date(created).toISOString() : null;
+  return { ok: true, messageId, delivery, directory, server: chosen.url, proof: proof.proof, ...(queuedAt ? { queuedAt } : {}), ...(proof.message ? { message: proof.message } : {}) };
 };
 
 // Every item the session's inbox still holds, read from the first candidate

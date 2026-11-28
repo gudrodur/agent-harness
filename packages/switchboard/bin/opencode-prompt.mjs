@@ -213,7 +213,7 @@ const main = async (argv) => {
     onAccepted: ({ messageId }) => out({ ok: true, phase: 'accepted', messageId, delivery, session }),
   });
   if (r.ok) {
-    out({ ok: true, messageId: r.messageId, delivery: r.delivery, session, server: r.server ?? null, proof: r.proof ?? null });
+    out({ ok: true, messageId: r.messageId, delivery: r.delivery, session, server: r.server ?? null, proof: r.proof ?? null, queuedAt: r.queuedAt ?? null });
     process.stderr.write(`opencode-prompt: delivered to ${session} (item ${r.messageId}, ${r.delivery}, ${r.proof === 'inbox' ? 'in its inbox' : 'in its message log'}, ${r.server ?? 'the registry server'})\n`);
     return;
   }

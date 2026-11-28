@@ -563,6 +563,97 @@ test('agent-send delivers to an OpenCode seat through its server and closes the 
   }
 });
 
+// The 2026-11-28 incident: a steer cannot land during a running tool call, so a
+// prompt the server holds in the session's inbox is QUEUED, not read. Reporting
+// it as "delivered ... exit 0" made an overseer take a note that sat 37 minutes
+// for one that had been read. An inbox-held prompt is exit 8 (pending in the
+// steering queue until the tool boundary, not lost, do not resend); once the
+// session has consumed it, it is a message and exit 0.
+test('agent-send reports a prompt still in the seat inbox as queued, exit 8, not delivered', async () => {
+  const stub = await startStubServer({ inbox: true });
+  const reg = writeRegistry(dir, stub.port, stub.password, { file: path.join(dir, 'reg-queued.json') });
+  writeBeacon();
+  try {
+    const r = await runSend(['--to', KEY, '--text', 'read when your tool call ends'], agentEnv(reg));
+    assert.equal(r.code, 8, `${r.out}${r.err}`);
+    assert.match(r.err, /queued in .*steering inbox until its current tool call ends/);
+    assert.match(r.err, /not lost, do not resend/);
+    assert.doesNotMatch(r.err, /delivered to/);
+    assert.equal(stub.state.prompts.length, 1);
+    assert.equal(fs.existsSync(kittyLog), false);
+    // The row is closed all the same: the server has the text, and the
+    // recipient's own mailbox drain must not deliver it a second time.
+    const rows = readRows(KEY, { dir: mboxDir });
+    const msg = rows.find((x) => x && typeof x.id === 'string' && x.text === 'read when your tool call ends');
+    assert.ok(msg, 'the send left a message row');
+    assert.equal(rows.find((x) => x && x.ack === msg.id)?.deliveredAs, 'api');
+    assert.equal(msg.messageId, stub.state.prompts[0].messageId);
+  } finally {
+    await stub.close();
+  }
+});
+
+test('agent-send reports a prompt the session has already consumed as delivered, exit 0', async () => {
+  const stub = await startStubServer({ inbox: false });
+  const reg = writeRegistry(dir, stub.port, stub.password, { file: path.join(dir, 'reg-consumed.json') });
+  writeBeacon();
+  try {
+    const r = await runSend(['--to', KEY, '--text', 'already picked up'], agentEnv(reg));
+    assert.equal(r.code, 0, `${r.out}${r.err}`);
+    assert.match(r.err, /delivered to .* through its OpenCode server/);
+    assert.doesNotMatch(r.err, /queued in/);
+  } finally {
+    await stub.close();
+  }
+});
+
+// `--file` sends a pointer on kitty, which types one line. The server takes
+// multi-line text, so an OpenCode seat is sent the note itself: a pointer
+// delivered in a batch with other messages was read as the next message's
+// content and the file was never opened.
+test('agent-send --file to an OpenCode seat posts the file content with the path as a footer', async () => {
+  const stub = await startStubServer();
+  const reg = writeRegistry(dir, stub.port, stub.password, { file: path.join(dir, 'reg-file-small.json') });
+  writeBeacon();
+  const notes = path.join(dir, `notes-${n}`);
+  const src = path.join(dir, `note-${n}.md`);
+  const content = 'Wind down now.\n1. finish the push\n2. send LOKA-DONE\n';
+  fs.writeFileSync(src, content);
+  try {
+    const r = await runSend(['--to', KEY, '--file', src], agentEnv(reg, { AGENT_SWITCHBOARD_NOTES_DIR: notes }));
+    assert.equal(r.code, 0, `${r.out}${r.err}`);
+    const posted = stub.state.prompts[0].body.text;
+    assert.ok(posted.includes(content), `the posted body carries the file's bytes: ${posted}`);
+    const copies = fs.readdirSync(notes);
+    assert.equal(copies.length, 1, 'the durable copy is still written');
+    const footer = posted.trim().split('\n').pop();
+    assert.ok(footer.includes(path.join(notes, copies[0])), `the last line names the copy: ${footer}`);
+    assert.doesNotMatch(posted, /read .*, a note written for you/, 'no pointer-only form');
+  } finally {
+    await stub.close();
+  }
+});
+
+test('agent-send --file over 8 KB to an OpenCode seat keeps the pointer form', async () => {
+  const stub = await startStubServer();
+  const reg = writeRegistry(dir, stub.port, stub.password, { file: path.join(dir, 'reg-file-big.json') });
+  writeBeacon();
+  const notes = path.join(dir, `notes-${n}`);
+  const src = path.join(dir, `big-${n}.md`);
+  const big = `${'x'.repeat(100)}\n`.repeat(100);
+  fs.writeFileSync(src, big);
+  try {
+    const r = await runSend(['--to', KEY, '--file', src], agentEnv(reg, { AGENT_SWITCHBOARD_NOTES_DIR: notes }));
+    assert.equal(r.code, 0, `${r.out}${r.err}`);
+    const posted = stub.state.prompts[0].body.text;
+    assert.match(posted, /read .*, a note written for you/);
+    assert.ok(!posted.includes(big), 'the large file is not inlined');
+    assert.ok(posted.length < 1000);
+  } finally {
+    await stub.close();
+  }
+});
+
 // A `queue` delivery waits for the end of the current work, which a seat
 // looping inside one turn never reaches: 18 notes were held that way by the
 // supervisor on 2026-11-28. --queue therefore posts a steer (delivered before
@@ -577,7 +668,8 @@ test('agent-send --queue to an OpenCode seat steers mid-turn and folds the backl
   writeBeacon();
   try {
     const r = await runSend(['--to', KEY, '--queue', '--text', 'when you finish, list the CI failures'], agentEnv(reg));
-    assert.equal(r.code, 0, `${r.out}${r.err}`);
+    // The stub keeps both items in the inbox, so the seat has not read them: exit 8.
+    assert.equal(r.code, 8, `${r.out}${r.err}`);
     assert.equal(stub.state.prompts.length, 2);
     assert.equal(stub.state.prompts[0].body.delivery, 'steer', 'the backlog does not wait for the turn end');
     assert.match(stub.state.prompts[0].body.text, /\[queued 2026-11-28T10:10:00.000Z\] earlier queued note/);
