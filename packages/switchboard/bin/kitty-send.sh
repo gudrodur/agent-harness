@@ -224,12 +224,23 @@ tab_state_of() { # $1 = window id, $2 = optional kitty @ ls record
 }
 # The full --json verdict, or nothing with exit 1. The send proof below reads
 # .session and .lines off it.
-# stderr is dropped unless TAB_STATE_ERR names a file (the proof's first read
-# sets it to /dev/stderr, so a degraded OpenCode proof is said once, not on
-# every poll).
 tab_state_json() { # $1 = window id, $2 = optional kitty @ ls record
   [ -x "$STATE_SH" ] || return 1
-  TAB_STATE_LS_JSON="${2:-}" "$STATE_SH" "$1" --json 2>"${TAB_STATE_ERR:-/dev/null}" || return 1
+  TAB_STATE_LS_JSON="${2:-}" "$STATE_SH" "$1" --json 2>/dev/null || return 1
+}
+# The same read, but a degraded OpenCode proof (an unreadable store: the older
+# directory-based choice is in use) is said once on stderr, not on every poll:
+# only tab-state's `opencode-client-session:` line passes, nothing else it prints.
+tab_state_json_warn() { # $1 = window id, $2 = optional kitty @ ls record
+  [ -x "$STATE_SH" ] || return 1
+  local errf out rc
+  errf=$(mktemp) || return 1
+  out=$(TAB_STATE_LS_JSON="${2:-}" "$STATE_SH" "$1" --json 2>"$errf")
+  rc=$?
+  grep '^opencode-client-session: ' "$errf" >&2 || true
+  rm -f "$errf"
+  [ "$rc" = 0 ] || return 1
+  printf '%s' "$out"
 }
 
 # CLAUDE CODE TABS (#38). The session record and transcript readers live in
@@ -922,7 +933,7 @@ fi
 # found only after a --wait-idle, --deadline or --idle-when wait would have held
 # the caller for the whole bound first, and a --now or bare send would have
 # reached the typed path with no proof of which session it types into.
-if qjs=$(TAB_STATE_ERR=/dev/stderr tab_state_json "$WID" "${WREC:-}"); then
+if qjs=$(tab_state_json_warn "$WID" "${WREC:-}"); then
   refuse_unproven_opencode "$qjs"
   if [ "$QUEUE" = 1 ]; then
     oc=$(printf '%s' "$qjs" | jq -r '.session // ""' 2>/dev/null)
