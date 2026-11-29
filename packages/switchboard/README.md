@@ -132,7 +132,7 @@ agent-send.mjs --release-role <name>              # give up a role this session 
 agent-send.mjs --who [--json]               # live seats: window, session, cwd, repo, branch, roles, title
 # A multi-line --text reaches a mailbox consumer whole; on the kitty fallback it becomes a --file note
 # under ~/.local/state/agent-switchboard/notes/. --file PATH (relative resolves against your cwd) is copied there too,
-# so the pointer survives the sender's scratch dir and carries "Message id: <id>" and "Source: <path>"; the copy is kept while its row or a replacement is queued, else pruned after 14 days. The process title hides the text from `pkill -f`.
+# so the pointer survives the sender's scratch dir and carries "Message id: <id>" and "Source: <path>"; the copy is kept while its row or a replacement is queued, else pruned after 14 days. An OpenCode seat is sent a --file of at most 8 KB as the note itself, with the copy's path as a footer. The process title hides the text from `pkill -f`.
 
 # Open a titled tab with its brief and confirm it started (exit 2 means no terminal remote control): --model is required, and a session on another model closes the tab (exit 3).
 # Both launchers share --list (the tabs this machine launched) and --close <window-id> (refuses a window it did not launch).

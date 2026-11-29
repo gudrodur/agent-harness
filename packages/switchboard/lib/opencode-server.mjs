@@ -317,20 +317,48 @@ const candidateServices = (service, servers) => {
 // is not called proven — a false "unproven" costs a look, a false "delivered"
 // loses the text.
 //
+// An item found in the inbox is read once more after a short wait. The answer
+// to a prompt comes back milliseconds after the POST, and a steer sent to an
+// IDLE seat starts a run: it is in the inbox at the first read and a message at
+// the next. One re-read, never a loop, so a seat that really is inside a tool
+// call costs one short wait; AGENT_SWITCHBOARD_INBOX_RECHECK_MS sets it (0 turns it off).
+const INBOX_RECHECK_MS = 750;
+const inboxRecheckMs = () => {
+  const n = Number(process.env.AGENT_SWITCHBOARD_INBOX_RECHECK_MS);
+  return process.env.AGENT_SWITCHBOARD_INBOX_RECHECK_MS != null && Number.isFinite(n) && n >= 0 ? n : INBOX_RECHECK_MS;
+};
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 // Answers {ok: true, messageId, proof, message?} or the unproven failure.
 const provePromptItem = async ({ service, sessionId, messageId, deadline, what = 'the prompt' }) => {
   const left = () => deadline - Date.now();
   if (left() < 100) {
     return { ok: false, code: 'unproven', messageId, why: `no time was left in the budget to read item ${messageId} back` };
   }
-  const inboxBudget = Math.max(100, Math.min(left() - 100, Math.floor(left() * 0.5)));
-  const inbox = await requestJson({
-    service,
-    apiPath: `${inboxPath(sessionId)}?limit=${INBOX_PAGE}`,
-    timeoutMs: inboxBudget,
-  });
-  const items = inbox.ok && Array.isArray(inbox.data?.data) ? inbox.data.data : [];
-  if (items.some((item) => item?.id === messageId)) return { ok: true, messageId, proof: 'inbox' };
+  const readInbox = async () => {
+    const inboxBudget = Math.max(100, Math.min(left() - 100, Math.floor(left() * 0.5)));
+    const r = await requestJson({ service, apiPath: `${inboxPath(sessionId)}?limit=${INBOX_PAGE}`, timeoutMs: inboxBudget });
+    return { r, listed: r.ok && Array.isArray(r.data?.data) && r.data.data.some((item) => item?.id === messageId) };
+  };
+  const first = await readInbox();
+  const inbox = first.r;
+  if (first.listed) {
+    // The wait must leave room for the re-read and the log read after it.
+    const wait = Math.min(inboxRecheckMs(), Math.floor((left() - 300) / 3));
+    if (wait <= 0) return { ok: true, messageId, proof: 'inbox' };
+    await sleep(wait);
+    const again = await readInbox();
+    // A re-read that failed or still lists the item leaves the first read's answer standing.
+    if (!again.r.ok || again.listed || left() < 100) return { ok: true, messageId, proof: 'inbox' };
+    const consumed = await requestJson({
+      service,
+      apiPath: `/api/session/${encodeURIComponent(sessionId)}/message/${encodeURIComponent(messageId)}`,
+      timeoutMs: left(),
+    });
+    if (consumed.ok && consumed.data?.data?.id === messageId) return { ok: true, messageId, proof: 'message', message: consumed.data.data };
+    // Gone from the inbox, not in the log yet: it was seen queued, so it stays queued (never resent).
+    return { ok: true, messageId, proof: 'inbox' };
+  }
   const backBudget = left();
   if (backBudget < 100) {
     return { ok: false, code: 'unproven', messageId, why: `no time was left in the budget to read item ${messageId} back` };
@@ -380,7 +408,8 @@ const provePromptItem = async ({ service, sessionId, messageId, deadline, what =
 // then see that the text is already in, and record it as unproven instead of
 // delivering it again.
 //
-// Answers: {ok: true, messageId, delivery, directory, server, proof} on proof;
+// Answers: {ok: true, messageId, delivery, directory, server, proof, queuedAt?} on proof
+// (`proof: 'inbox'` means the session has NOT consumed the item yet);
 // {ok: false, code: 'unproven', messageId, why} when the prompt was accepted
 // but neither the inbox nor the message log has it (the caller must not resend
 // blind); otherwise the requestJson failure of the registry server, untouched.
@@ -445,7 +474,11 @@ export const deliverPrompt = async ({
 
   const proof = await provePromptItem({ service: chosen, sessionId, messageId, deadline: startedAt + timeoutMs });
   if (!proof.ok) return proof;
-  return { ok: true, messageId, delivery, directory, server: chosen.url, proof: proof.proof, ...(proof.message ? { message: proof.message } : {}) };
+  // When the server stamped the item, the time it was queued: a caller that
+  // reports "queued, not read yet" says since when.
+  const created = sent.data?.data?.time?.created;
+  const queuedAt = Number.isFinite(created) ? new Date(created).toISOString() : null;
+  return { ok: true, messageId, delivery, directory, server: chosen.url, proof: proof.proof, ...(queuedAt ? { queuedAt } : {}), ...(proof.message ? { message: proof.message } : {}) };
 };
 
 // Every item the session's inbox still holds, read from the first candidate

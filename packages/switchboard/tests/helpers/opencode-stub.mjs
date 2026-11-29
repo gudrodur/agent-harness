@@ -33,6 +33,11 @@ export const startStubServer = async ({
   // Items the inbox already holds at start (a `queue` backlog), each as the
   // server lists it: {id, type, delivery, time: {created}, payload: {text}}.
   inboxItems = [],
+  // An idle seat starts a run on the steer it was just sent, so the item is
+  // in the inbox for a moment and then gone (a message). With a number N the
+  // prompts this stub accepted are consumed once N inbox reads have happened:
+  // read N still lists them, read N + 1 does not.
+  consumeAfterInboxReads = null,
   // The answer to a drain's combined POST, so a test can make the drain fail
   // while a plain prompt would succeed.
   drainStatus = 200,
@@ -112,6 +117,10 @@ export const startStubServer = async ({
     const inboxRoute = /^\/api\/session\/([^/]+)\/inbox$/.exec(p);
     if (inboxRoute && method === 'GET') {
       state.inboxReads.push({ sessionId: inboxRoute[1] });
+      if (consumeAfterInboxReads != null && state.inboxReads.length > consumeAfterInboxReads) {
+        const mine = new Set(state.prompts.map((p) => p.messageId));
+        state.inboxItems = state.inboxItems.filter((i) => !mine.has(i.id));
+      }
       json(res, 200, { data: state.inboxItems });
       return;
     }
