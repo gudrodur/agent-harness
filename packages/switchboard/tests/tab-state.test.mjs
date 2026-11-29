@@ -51,7 +51,7 @@ before(async () => {
     '  created=$(cat "$state/created" 2>/dev/null || date +%s%N)',
     '  fg=\'[]\'',
     '  [ -f "$state/claude-pid" ] && fg=$(printf \'[{"pid":%s,"cmdline":["/usr/bin/claude"]}]\' "$(cat "$state/claude-pid")")',
-    '  [ -f "$state/oc-client" ] && fg=$(printf \'[{"pid":%s,"cmdline":%s}]\' "$pid" "$(cat "$state/oc-client")")',
+    '  [ -f "$state/oc-client" ] && fg=$(printf \'[{"pid":2147000000,"cmdline":%s}]\' "$(cat "$state/oc-client")")',
     `  printf '[{"tabs":[{"title":"mock","windows":[{"id":${WID},"title":"mock","pid":%s,"cwd":${JSON.stringify(WCWD)},"created_at":%s,"foreground_processes":%s}]}]}]\\n' "$pid" "$created" "$fg"`,
     '  exit 0',
     'fi',
@@ -332,6 +332,25 @@ test('a mini client is read off the session its --prompt opened, not the newest 
   } finally {
     await fs.writeFile(path.join(sessDir, 'created'), createdNs());
     await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('an unreadable OpenCode store says once that the degraded path is in use, and the verdict is unchanged', async () => {
+  await clearLinks();
+  const bad = path.join(sessDir, 'corrupt-opencode.db');
+  await fs.writeFile(bad, 'this is not sqlite');
+  await setClient(miniOf(BRIEF_A));
+  try {
+    const r = await runScript([WID, '--json'], { OPENCODE_TAB_DB: bad });
+    const lines = r.err.split('\n').filter((l) => l.startsWith('opencode-client-session: '));
+    assert.equal(lines.length, 1, r.err);
+    assert.match(lines[0], /older directory-based choice is used/);
+    assert.equal(JSON.parse(r.out).session ?? '', '', 'no session was invented from the unreadable store');
+    // A store that is simply absent is the ordinary no-OpenCode case: silent.
+    const quiet = await runScript([WID, '--json'], { OPENCODE_TAB_DB: NO_OPENCODE_DB() });
+    assert.equal(quiet.err, '');
+  } finally {
+    await fs.rm(bad, { force: true });
   }
 });
 

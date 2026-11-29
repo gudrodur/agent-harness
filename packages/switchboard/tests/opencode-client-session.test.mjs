@@ -9,16 +9,20 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
   MIN_PROMPT_CHARS,
   PROMPT_START_WINDOW_MS,
   clientArgvsOf,
   isOpencodeArgv,
+  promptKey,
   promptOf,
   resolveWindowSession,
   sessionNamedBy,
 } from '../lib/opencode-client-session.mjs';
 
+const CLI = fileURLToPath(new URL('../lib/opencode-client-session.mjs', import.meta.url));
 let dir;
 before(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-client-session-'));
@@ -31,7 +35,25 @@ const BRIEF = 'Read /notes/brief-alpha-lane.md and carry it out in full.';
 const NOW = Date.now();
 const WINDOW_NS = (NOW - 60_000) * 1e6; // the window began a minute ago
 const mini = (prompt) => ['/home/x/.opencode/bin/opencode', 'mini', '--server', 'http://127.0.0.1:1', '--prompt', prompt];
-const win = (argv, extra = {}) => ({ id: 7, pid: 0, foreground: [{ pid: 1, cmdline: argv }], createdAtNs: WINDOW_NS, ...extra });
+// No pid on the process: its start time is unknown, so the window's birth is the lower bound.
+const win = (argv, extra = {}) => ({ id: 7, pid: 0, foreground: [{ cmdline: argv }], createdAtNs: WINDOW_NS, ...extra });
+// A /proc with `btime` and one stat line per pid, so a client's start time is known.
+let nProc = 0;
+const fakeProc = (starts) => {
+  nProc += 1;
+  const procDir = path.join(dir, `proc-${nProc}`);
+  const btime = Math.floor(NOW / 1000) - 100_000;
+  fs.mkdirSync(procDir, { recursive: true });
+  fs.writeFileSync(path.join(procDir, 'stat'), `cpu  1 2 3\nbtime ${btime}\nprocesses 99\n`);
+  for (const [pid, startMs] of Object.entries(starts)) {
+    fs.mkdirSync(path.join(procDir, pid), { recursive: true });
+    const ticks = Math.round((startMs / 1000 - btime) * 100);
+    // pid (comm) state ppid, then 17 more fields, then field 22: starttime.
+    fs.writeFileSync(path.join(procDir, pid, 'stat'), `${pid} (opencode) S 1 ${'0 '.repeat(17)}${ticks} 0 0\n`);
+  }
+  return procDir;
+};
+const winAt = (argv, pid, extra = {}) => ({ id: 7, pid: 0, foreground: [{ pid, cmdline: argv }], createdAtNs: WINDOW_NS, ...extra });
 
 let nDb = 0;
 // sessions: [{id, brief, at (ms), parent}]
@@ -127,13 +149,61 @@ test('a prompt that opened two sessions, none, or is too short names no session'
   assert.equal(resolveWindowSession(win(['opencode']), { dbPath: db }).reason, 'opencode-session-unnamed');
 });
 
-test('a session that began before the window, or long after it, is not what its prompt opened', () => {
+test('a session that began before the client, or long after it, is not what its prompt opened', () => {
   const db = store([
     { id: 'ses_before01', brief: BRIEF, at: NOW - 3_600_000 }, // an earlier run of the same brief
     { id: 'ses_ownrun01', brief: BRIEF, at: NOW - 55_000 },
-    { id: 'ses_muchlate', brief: BRIEF, at: NOW - 60_000 + PROMPT_START_WINDOW_MS + 60_000 }, // a later run
+    { id: 'ses_muchlate', brief: BRIEF, at: NOW - 58_000 + PROMPT_START_WINDOW_MS + 60_000 }, // a later run
   ]);
-  assert.equal(resolveWindowSession(win(mini(BRIEF)), { dbPath: db }).id, 'ses_ownrun01');
+  const procDir = fakeProc({ 4242: NOW - 58_000 });
+  assert.equal(resolveWindowSession(winAt(mini(BRIEF), 4242), { dbPath: db, procDir }).id, 'ses_ownrun01');
+  // The client's start time unknown: the window's birth is the lower bound only.
+  const noProc = resolveWindowSession(win(mini(BRIEF)), { dbPath: db, procDir: fakeProc({}) });
+  assert.equal(noProc.reason, 'opencode-session-ambiguous', 'two later runs and no upper bound: refused, never guessed');
+  assert.doesNotMatch(noProc.why, /ses_before01/, 'a session before the window is never a candidate');
+});
+
+test('a client started an hour after its window is bounded by its own start, not the window\'s birth', () => {
+  const hourLater = NOW - 60_000; // the client began a minute ago
+  const windowBirth = (NOW - 3_600_000 - 60_000) * 1e6; // its window an hour and a minute ago
+  const db = store([{ id: 'ses_ownrun01', brief: BRIEF, at: hourLater + 2_000 }]);
+  const procDir = fakeProc({ 4242: hourLater });
+  const r = resolveWindowSession(winAt(mini(BRIEF), 4242, { createdAtNs: windowBirth }), { dbPath: db, procDir });
+  assert.deepEqual(r, { client: true, id: 'ses_ownrun01', by: 'prompt' });
+});
+
+test('an unknown time is unbounded, not an empty range', () => {
+  const db = store([{ id: 'ses_ownrun01', brief: BRIEF, at: NOW - 3_000_000 }]);
+  // No window birth (0) and no readable start: nothing to bound by.
+  const r = resolveWindowSession({ id: 7, pid: 0, foreground: [{ cmdline: mini(BRIEF) }], createdAtNs: 0 }, { dbPath: db, procDir: fakeProc({}) });
+  assert.deepEqual(r, { client: true, id: 'ses_ownrun01', by: 'prompt' });
+});
+
+test('a prompt is compared with whitespace collapsed, in JS: a trailing newline or tab is not a different brief', () => {
+  // SQLite's trim() strips spaces only, so a stored "...\n" never equalled the argv prompt.
+  const stored = `${BRIEF}\n`;
+  const db = store([{ id: 'ses_aaaa0001', brief: stored }, { id: 'ses_bbbb0002', brief: 'Read  /notes/brief-bravo-lane.md\tand carry it out in full.\r\n' }]);
+  assert.deepEqual(resolveWindowSession(win(mini(BRIEF)), { dbPath: db }), { client: true, id: 'ses_aaaa0001', by: 'prompt' });
+  assert.equal(resolveWindowSession(win(mini(`${BRIEF}\n\n`)), { dbPath: db }).id, 'ses_aaaa0001', 'the argv side is normalised too');
+  assert.equal(resolveWindowSession(win(mini('Read /notes/brief-bravo-lane.md and carry it out in full.')), { dbPath: db }).id, 'ses_bbbb0002', 'inner runs of whitespace collapse');
+  assert.equal(promptKey('  a \n\t b  '), 'a b');
+  assert.equal(promptOf(['opencode', 'mini', '--prompt', 'x\ny']), 'x y');
+});
+
+test('helper opencode processes in the foreground do not unprove a client that names its session', () => {
+  const db = store([{ id: 'ses_aaaa0001', brief: BRIEF }]);
+  const named = ['opencode', 'mini', '--session', 'ses_aaaa0001'];
+  const procs = (...argvs) => ({ id: 7, pid: 0, createdAtNs: WINDOW_NS, foreground: argvs.map((cmdline) => ({ cmdline })) });
+  for (const helper of [['opencode', 'serve', '--port', '4096'], ['opencode', 'session', 'list'], ['/home/x/.opencode/bin/opencode']]) {
+    assert.deepEqual(resolveWindowSession(procs(helper, named), { dbPath: db }), { client: true, id: 'ses_aaaa0001', by: 'argv' }, `${helper.join(' ')} first`);
+    assert.deepEqual(resolveWindowSession(procs(named, helper), { dbPath: db }), { client: true, id: 'ses_aaaa0001', by: 'argv' }, `${helper.join(' ')} last`);
+  }
+  // A prompt client with a helper beside it resolves the same way.
+  assert.equal(resolveWindowSession(procs(['opencode', 'serve'], mini(BRIEF)), { dbPath: db }).id, 'ses_aaaa0001');
+  // Only helpers, nothing names a session: still unproven, and says why.
+  assert.equal(resolveWindowSession(procs(['opencode', 'serve'], ['opencode', 'session', 'list']), { dbPath: db }).reason, 'opencode-session-unnamed');
+  // A sibling that names something it cannot prove is not a helper: refused.
+  assert.equal(resolveWindowSession(procs(named, mini('Read /notes/some-other-brief.md and do it.')), { dbPath: db }).reason, 'opencode-session-unmatched');
 });
 
 test('two clients in one window that name different sessions are ambiguous', () => {
@@ -150,4 +220,22 @@ test('a store that cannot be read is "cannot tell", flagged unreadable', () => {
   const bad = path.join(dir, 'not-a-db.db');
   fs.writeFileSync(bad, 'this is not sqlite');
   assert.equal(resolveWindowSession(win(mini(BRIEF)), { dbPath: bad }).unreadable, true);
+});
+
+test('an unreadable store prints one stderr line saying the degraded path is in use, and keeps the answer', () => {
+  const bad = path.join(dir, 'warn-not-a-db.db');
+  fs.writeFileSync(bad, 'this is not sqlite');
+  const ls = JSON.stringify([{ tabs: [{ windows: [{ id: 7, pid: 0, created_at: WINDOW_NS, foreground_processes: [{ pid: 1, cmdline: mini(BRIEF) }] }] }] }]);
+  const r = spawnSync(process.execPath, [CLI, '--db', bad, '--window', '7', '--proc-dir', fakeProc({})], { input: ls, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.client, true);
+  assert.equal(out.unreadable, true, 'the behaviour itself is unchanged: the caller keeps its older path');
+  const lines = r.stderr.split('\n').filter(Boolean);
+  assert.equal(lines.length, 1, r.stderr);
+  assert.match(lines[0], /^opencode-client-session: .*(cannot be read|could not be queried)/);
+  assert.match(lines[0], /older directory-based choice is used/);
+  // A readable store says nothing.
+  const ok = spawnSync(process.execPath, [CLI, '--db', store([{ id: 'ses_aaaa0001', brief: BRIEF }]), '--window', '7', '--proc-dir', fakeProc({})], { input: ls, encoding: 'utf8' });
+  assert.equal(ok.stderr, '');
 });

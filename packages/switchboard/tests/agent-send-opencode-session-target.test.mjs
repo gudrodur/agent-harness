@@ -67,6 +67,7 @@ beforeEach(() => {
   fs.writeFileSync(lsStub, `#!/usr/bin/env bash\ncase "$*" in *ls*) cat ${JSON.stringify(lsFile)} ;; esac\n`, { mode: 0o755 });
 });
 
+const NO_SUCH_PID = 2_147_000_000;
 const writeLs = (windows) => {
   const created = (Date.now() - 120_000) * 1e6;
   fs.writeFileSync(lsFile, JSON.stringify([{
@@ -74,7 +75,8 @@ const writeLs = (windows) => {
       title: 'lanes',
       windows: windows.map((w) => ({
         id: w.id, title: w.title ?? 'lane', pid: w.pid ?? process.pid, cwd: CWD, created_at: created,
-        foreground_processes: [{ pid: w.pid ?? process.pid, cmdline: w.argv }],
+        // A pid that is not running: the client's start time is unknown here, so the window's birth is the lower bound.
+        foreground_processes: [{ pid: NO_SUCH_PID, cmdline: w.argv }],
       })),
     }],
   }]));

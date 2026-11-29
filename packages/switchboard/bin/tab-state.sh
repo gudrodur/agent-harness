@@ -196,8 +196,8 @@ read_claude_state() {
 # Which session: the one the window's OpenCode client is proven to host
 # (lib/opencode-client-session.mjs): the client's `--session <id>`, or its
 # `--prompt` equal to the first user message of exactly one session that began
-# no earlier than the window (pty numbers, and so this window's pid, are
-# reused by the OS). The directory is NOT evidence: every lane in one checkout
+# no earlier than the client process (its start time from /proc; pty numbers,
+# and so this window's pid, are reused by the OS). The directory is NOT evidence: every lane in one checkout
 # shares it, and the newest session there is some other window's (2026-11-29:
 # two windows were sent to the newest lane's session and told it was
 # delivered). A client with no proof is state=unknown reason=opencode-session-*
@@ -214,8 +214,17 @@ read_claude_state() {
 read_opencode_state() {
   [ -n "${OPENCODE_TAB_DB:-}" ] && [ -r "$OPENCODE_TAB_DB" ] || return 1
   command -v node >/dev/null 2>&1 || return 1
+  # The resolver's one `opencode-client-session:` line (an unreadable store: the
+  # older directory-based choice is in use) is passed on; anything else it
+  # prints on stderr stays quiet, as before.
+  local oc_err oc_rc
+  oc_err=$(mktemp) || return 1
   RES=$(printf '%s' "$WIN_JSON" | node "$SDIR/../lib/opencode-client-session.mjs" \
-    --db "$OPENCODE_TAB_DB" --window "$WID" --wpid "${WPID:-0}" --proc-dir "$TAB_STATE_PROC_DIR" 2>/dev/null) || return 1
+    --db "$OPENCODE_TAB_DB" --window "$WID" --wpid "${WPID:-0}" --proc-dir "$TAB_STATE_PROC_DIR" 2>"$oc_err")
+  oc_rc=$?
+  grep '^opencode-client-session: ' "$oc_err" >&2 || true
+  rm -f "$oc_err"
+  [ "$oc_rc" = 0 ] || return 1
   [ "$(printf '%s' "$RES" | jq -r '.client // false' 2>/dev/null)" = true ] || return 1
   [ "$(printf '%s' "$RES" | jq -r '.unreadable // false' 2>/dev/null)" != true ] || return 1
   OC_SID=$(printf '%s' "$RES" | jq -r '.id // empty' 2>/dev/null)

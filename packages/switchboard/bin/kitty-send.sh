@@ -90,13 +90,16 @@
 #   19 the window runs an OpenCode client, and no session can be PROVEN to be
 #      the one it hosts — NOTHING WAS SENT. The proof is the client's own
 #      `--session <id>`, or its `--prompt` equal to the first user message of
-#      exactly one session that began after the window. Several clients can
+#      exactly one session that began after the client process did. Several clients can
 #      share one server and one directory, so the newest session in the
 #      directory is some other window's: a note posted there was reported as
 #      delivered to the wrong agent (2026-11-29, three notes). The stderr line
 #      names why: opencode-session-unnamed, -prompt-short, -unmatched,
 #      -ambiguous or -missing. Address the session by its id instead
 #      (`agent-send --to ses_...`), or restart the client with `--session`.
+#      Every mode refuses it BEFORE any wait (--queue, --now, --wait-idle,
+#      --deadline, --idle-when and a bare send alike). agent-send puts a
+#      withdrawn or parkable row back on 19 (exit 3).
 #
 # A composer echo is NOT delivery. An agent TUI's
 # composer collapses a send-text burst into a `[Pasted text #N +M lines]` chip
@@ -221,9 +224,12 @@ tab_state_of() { # $1 = window id, $2 = optional kitty @ ls record
 }
 # The full --json verdict, or nothing with exit 1. The send proof below reads
 # .session and .lines off it.
+# stderr is dropped unless TAB_STATE_ERR names a file (the proof's first read
+# sets it to /dev/stderr, so a degraded OpenCode proof is said once, not on
+# every poll).
 tab_state_json() { # $1 = window id, $2 = optional kitty @ ls record
   [ -x "$STATE_SH" ] || return 1
-  TAB_STATE_LS_JSON="${2:-}" "$STATE_SH" "$1" --json 2>/dev/null || return 1
+  TAB_STATE_LS_JSON="${2:-}" "$STATE_SH" "$1" --json 2>"${TAB_STATE_ERR:-/dev/null}" || return 1
 }
 
 # CLAUDE CODE TABS (#38). The session record and transcript readers live in
@@ -910,15 +916,23 @@ fi
 # of a detached waiter polling a screen that may never go idle (a seat looping
 # inside one turn never does). The drain also folds anything the inbox still
 # holds as `queue` into one combined steer, so no note waits for a turn end.
-if [ "$QUEUE" = 1 ] && qjs=$(tab_state_json "$WID" "${WREC:-}"); then
+#
+# Whatever the mode, a window whose OpenCode client names no provable session is
+# refused HERE (exit 19), before any wait loop, waiter or API call: a refusal
+# found only after a --wait-idle, --deadline or --idle-when wait would have held
+# the caller for the whole bound first, and a --now or bare send would have
+# reached the typed path with no proof of which session it types into.
+if qjs=$(TAB_STATE_ERR=/dev/stderr tab_state_json "$WID" "${WREC:-}"); then
   refuse_unproven_opencode "$qjs"
-  oc=$(printf '%s' "$qjs" | jq -r '.session // ""' 2>/dev/null)
-  case "$oc" in
-    opencode:?*)
-      OPENCODE_TAB_PID=$(printf '%s' "$qjs" | jq -r '.pid // 0' 2>/dev/null)
-      case "$OPENCODE_TAB_PID" in ''|*[!0-9]*|0) OPENCODE_TAB_PID="" ;; esac
-      opencode_api_send "${oc#opencode:}" steer drain || true ;;
-  esac
+  if [ "$QUEUE" = 1 ]; then
+    oc=$(printf '%s' "$qjs" | jq -r '.session // ""' 2>/dev/null)
+    case "$oc" in
+      opencode:?*)
+        OPENCODE_TAB_PID=$(printf '%s' "$qjs" | jq -r '.pid // 0' 2>/dev/null)
+        case "$OPENCODE_TAB_PID" in ''|*[!0-9]*|0) OPENCODE_TAB_PID="" ;; esac
+        opencode_api_send "${oc#opencode:}" steer drain || true ;;
+    esac
+  fi
 fi
 
 # --queue: hand the wait to a detached waiter and return. The waiter is this

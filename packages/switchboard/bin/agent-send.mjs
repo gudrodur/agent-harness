@@ -267,6 +267,16 @@ const usage = () => `Usage:
     15  --topic suppressed the send: the topic was already delivered to the
         recipient within --topic-window, so THIS message was not sent (benign
         when the earlier delivery is what you wanted; --force-topic sends anyway)
+    19  refused, nothing sent: kitty-send found an OpenCode client in the
+        window whose session it cannot prove (no client argv names it with
+        --session, and its --prompt matches no single session). Reached only
+        when agent-send hands kitty-send a window it did not resolve itself
+        (a role holder's window, a kitty fallback) and there is no mailbox to
+        park the row in; a withdrawn or parkable row is re-queued and exits 3
+        instead. A window id or title that agent-send resolves itself is
+        refused earlier: exit 1, "cannot be proven" with the reason on
+        stderr. Name the session (--to ses_...) or restart the client with
+        --session
     23  refused, nothing sent and nothing queued: a command that ends or wipes
         the conversation (/exit, /quit, /clear, /new, /reset, bare exit or
         quit) for a seat that is idle only because background work runs, in
@@ -306,7 +316,10 @@ const KITTY_TYPED_UNSUBMITTED = 16;
 // 23: a command that ends or wipes the conversation, over background work.
 // Deliberately not in KITTY_SENT_NOTHING: that set is put back, this is refused.
 const KITTY_ENDING_REFUSED = 23;
-const KITTY_SENT_NOTHING = new Set([1, 4, 5, 6, 7, 9, 11, KITTY_RC_DOWN, 17]);
+// 19: an OpenCode window whose session cannot be proven (no client argv names
+// it): nothing was typed, so a withdrawn row goes back like any other refusal.
+const KITTY_OPENCODE_UNPROVEN = 19;
+const KITTY_SENT_NOTHING = new Set([1, 4, 5, 6, 7, 9, 11, KITTY_RC_DOWN, 17, KITTY_OPENCODE_UNPROVEN]);
 // kitty-send's 11 and 12 are not agent-send's own 11 (--claim-role refused) and
 // 12 (--release-role refused): both leave as 1, "nothing sent".
 const exitOfKittySend = (st) => (st === 11 || st === KITTY_RC_DOWN ? 1 : (st ?? 1));
@@ -333,6 +346,7 @@ const KITTY_NOTHING_REASON = {
   11: 'screen unreadable or composer not clear',
   12: 'kitty remote control not answering',
   17: 'Copilot seat with no live Copilot in its foreground',
+  19: 'OpenCode window whose session cannot be proven',
 };
 // When a re-queued row is delivered. A seat stuck on a selection dialog (4) or
 // holding a draft or an unclear composer (9, 11) takes nothing at a tool call:
@@ -920,12 +934,12 @@ const main = (argv) => {
     // waiter that could keep a pipe open, so it keeps the inherited stderr.
     const holdErr = !verbose && !args.includes('--queue');
     const r = spawnSync(kittySend(), args, { stdio: ['inherit', 'inherit', holdErr ? 'pipe' : 'inherit'] });
-    // Exit 1, 11 and 17 carry kitty-send's own reason (no window, composer not
-    // clear, a Copilot seat whose Copilot is gone), which the generic re-queue
-    // line cannot know: always pass it on.
+    // Exit 1, 11, 17 and 19 carry kitty-send's own reason (no window, composer not
+    // clear, a Copilot seat whose Copilot is gone, an OpenCode window with no
+    // proven session), which the generic re-queue line cannot know: always pass it on.
     // On 0, 3, 8 and 10 agent-send prints its own single verdict line (below), so
     // kitty-send's chatter is trace; a failure it cannot explain still shows.
-    if (holdErr && r.stderr?.length && ![0, 3, 8, 10, KITTY_TYPED_UNSUBMITTED].includes(r.status) && !(requeue && KITTY_SENT_NOTHING.has(r.status) && r.status !== 1 && r.status !== 11 && r.status !== 17) && !(r.status === 7 && midTurnHeld)) process.stderr.write(r.stderr);
+    if (holdErr && r.stderr?.length && ![0, 3, 8, 10, KITTY_TYPED_UNSUBMITTED].includes(r.status) && !(requeue && KITTY_SENT_NOTHING.has(r.status) && r.status !== 1 && r.status !== 11 && r.status !== 17 && r.status !== KITTY_OPENCODE_UNPROVEN) && !(r.status === 7 && midTurnHeld)) process.stderr.write(r.stderr);
     // Refused, not "try later": no caller may put it back or hand it to a waiter.
     if (r.status === KITTY_ENDING_REFUSED) {
       process.stderr.write(`agent-send: kitty-send exit ${r.status} for ${args[1]}: nothing was sent and nothing is queued: the command ends or wipes the conversation and background work runs; send it once that work has finished\n`);

@@ -316,8 +316,8 @@ const miniArgv = (brief) => ['/home/x/opencode', 'mini', '--server', 'http://127
 const writeLanes = async (extraWindows = [], extraSessions = []) => {
   const pid = Number(await fs.readFile(path.join(stateDir, 'pid'), 'utf8'));
   const windows = [...LANES.map((l) => ({ id: l.win, argv: miniArgv(l.brief) })), ...extraWindows].map((w) => ({
-    id: w.id, title: 'lane', pid, cwd: CWD, created_at: (Date.now() - 120_000) * 1e6,
-    foreground_processes: [{ pid, cmdline: w.argv }],
+    id: w.id, title: w.title ?? 'lane', pid, cwd: CWD, created_at: (Date.now() - 120_000) * 1e6,
+    foreground_processes: [{ pid: 2_147_000_000, cmdline: w.argv }], // not running: start time unknown, the window's birth bounds from below
   }));
   await fs.writeFile(path.join(stateDir, 'windows.json'), JSON.stringify([{ tabs: [{ title: 'mock', windows }] }]));
   await fs.rm(ocDb(), { force: true });
@@ -356,6 +356,30 @@ test('each of several windows on one server and one directory is sent to its own
       } finally {
         await stub.close();
       }
+    }
+  }
+});
+
+// Every mode refuses an unproven window up front. A refusal found only after a
+// wait would hold the caller for the whole bound first: a busy window (spinner
+// title) under --wait-idle 30 used to wait it out and end 5, "idle wait ran out".
+test('an unproven window is refused at once in every mode, before any wait', async () => {
+  await writeLanes([
+    { id: 991030, title: '\u280b working', argv: ['/home/x/opencode'] }, // busy title, names no session
+  ]);
+  for (const flags of [['--now'], ['--wait-idle', '30'], ['--deadline', '30'], ['--idle-when', 'NEVER-MATCHES-ANYTHING'], []]) {
+    const stub = await startStubServer();
+    const reg = registry(stub);
+    try {
+      const t0 = Date.now();
+      const r = await send(['--to', '991030', '--text', 'must not land anywhere', '--timeout', '3', ...flags], { AGENT_SWITCHBOARD_OPENCODE_SERVICE: reg });
+      assert.equal(r.code, 19, `${flags}: ${r.out}${r.err}`);
+      assert.ok(Date.now() - t0 < 15_000, `${flags}: refused after ${Date.now() - t0} ms, so it waited first`);
+      assert.match(r.err, /cannot be proven/);
+      assert.equal(stub.state.prompts.length, 0);
+      assert.equal(await typed(), false);
+    } finally {
+      await stub.close();
     }
   }
 });
