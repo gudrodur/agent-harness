@@ -433,6 +433,22 @@ test('a fallback refused at a Copilot seat with no live Copilot (exit 17) puts t
   assert.equal(left[0].text, 'copilot gone steer');
 });
 
+// Exit 19 (an OpenCode window whose session cannot be proven) sends nothing too:
+// the withdrawn row goes back, or the refusal would lose the message.
+test('a fallback refused because the OpenCode window is unproven (exit 19) puts the message back', async () => {
+  fs.rmSync(fallbackArgv, { force: true });
+  fs.rmSync(mailboxPath(KEY_S1, { dir: mboxDir }), { force: true });
+  const { code, stderr } = await runSend(
+    ['--to', '991001', '--text', 'unproven window steer', '--deadline', '1'],
+    childEnv({ CLAUDE_CODE_SESSION_ID: 's2', AGENT_SEND_KITTY_SEND: realRulesStub, KITTY_SEND_STUB_EXIT: '19' }),
+  );
+  assert.equal(code, 3, stderr);
+  assert.match(stderr, /kitty-send exit 19 sent nothing \(OpenCode window whose session cannot be proven\) for \S+; re-queued as \S+/);
+  const left = readUnacked(KEY_S1, { dir: mboxDir });
+  assert.equal(left.length, 1, 'the withdrawn row is back in the mailbox');
+  assert.equal(left[0].text, 'unproven window steer');
+});
+
 // Exit 9 (a dirty composer holding a chip kitty-send does not own) also sends
 // nothing, so the withdrawn row must go back too, or the message is lost.
 test('a fallback refused at a dirty composer (exit 9) puts the message back in the mailbox', async () => {
@@ -2541,11 +2557,11 @@ const handoverFixture = async (name) => {
     if (prev === undefined) delete process.env.AGENT_SWITCHBOARD_DB; else process.env.AGENT_SWITCHBOARD_DB = prev;
   }
 };
-const seatHolder = async (fx, { minutesAgo = 0, windowId = 991002, pid = undefined } = {}) => {
+const seatHolder = async (fx, { minutesAgo = 0, windowId = 991002, pid = undefined, mailbox = true } = {}) => {
   const prev = process.env.AGENT_SWITCHBOARD_DB;
   process.env.AGENT_SWITCHBOARD_DB = fx.db;
   try {
-    fx.recordPresence({ sessionId: 'old-seat', cwd: '/repo/b', windowId, mailbox: true, pid: pid ?? null, now: Date.now() - minutesAgo * 60_000 });
+    fx.recordPresence({ sessionId: 'old-seat', cwd: '/repo/b', windowId, mailbox, pid: pid ?? null, now: Date.now() - minutesAgo * 60_000 });
     await withHandoverStore(fx.db, (s) => fx.claimRole(s, { role: 'lead', sessionId: 'old-seat', cwd: '/repo/b', windowId }));
   } finally {
     if (prev === undefined) delete process.env.AGENT_SWITCHBOARD_DB; else process.env.AGENT_SWITCHBOARD_DB = prev;
@@ -2973,6 +2989,19 @@ test('--help lists exit 2 and does not claim --no-wait falls back to kitty', asy
   assert.match(out, /^\s+2\s+--no-wait/m);
   assert.doesNotMatch(out, /kitty path runs as usual/);
   assert.match(out, /no mailbox[^]*?exit 1|exit 1[^]*?no mailbox/i);
+});
+
+test('--help lists exit 19 and says which path gives 19 and which gives 1', async () => {
+  const child = spawn('node', [SEND, '--help'], { env: childEnv() });
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  await new Promise((resolve) => child.on('close', resolve));
+  const block = out.match(/^\s+19\s+refused[^]*?(?=^\s+23\s)/m)?.[0] ?? '';
+  assert.ok(block, `no exit 19 entry: ${out}`);
+  assert.match(block, /OpenCode client/);
+  assert.match(block, /session it cannot prove/);
+  assert.match(block, /exit 1/, 'names the path that gives 1');
+  assert.match(block, /exits 3/, 'names the re-queue that gives 3');
 });
 
 // --status asks later what became of a row: the exit code is the verdict
@@ -3456,5 +3485,29 @@ test('a verified idle-live seat with a live writer is queued, never typed into',
   } finally {
     if (saved === undefined) delete process.env.AGENT_SWITCHBOARD_DB; else process.env.AGENT_SWITCHBOARD_DB = saved;
     fx.fp.destroy();
+  }
+});
+
+// A role holder whose beacon has no mailbox consumer is reached through
+// kitty-send, and its row parks in the holder's own mailbox when kitty-send
+// sends nothing. Exit 19 (an OpenCode window whose session cannot be proven)
+// is one of those: the message must still be in the mailbox, exit 3.
+test('a role holder whose OpenCode window is unproven (kitty-send exit 19): the message stays in its mailbox', async () => {
+  const fx = await handoverFixture('role-19');
+  await seatHolder(fx, { minutesAgo: 0, windowId: 991001, pid: process.pid, mailbox: false });
+  fs.rmSync(fallbackArgv, { force: true });
+  const { code, stderr } = await runSend(['--to', 'role:lead', '--text', 'role note, window unproven', '--deadline', '1'], handoverEnv(fx.db, {
+    CLAUDE_CODE_SESSION_ID: 's2', AGENT_SEND_KITTY_SEND: realRulesStub, KITTY_SEND_STUB_EXIT: '19', ...provenKitty(991001, '/repo/b'),
+  }));
+  assert.equal(code, 3, stderr);
+  assert.match(stderr, /kitty-send exit 19 sent nothing/);
+  assert.match(stderr, /exit 3: not delivered yet, do not resend/);
+  const saved = process.env.AGENT_SWITCHBOARD_DB;
+  process.env.AGENT_SWITCHBOARD_DB = fx.db;
+  try {
+    const rows = readUnacked(recipientKey({ cwd: '/repo/b', sessionId: 'old-seat' }));
+    assert.ok(rows.some((r) => r.text === 'role note, window unproven'), `the row must still be in the holder's mailbox: ${stderr}`);
+  } finally {
+    if (saved === undefined) delete process.env.AGENT_SWITCHBOARD_DB; else process.env.AGENT_SWITCHBOARD_DB = saved;
   }
 });

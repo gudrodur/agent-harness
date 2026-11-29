@@ -51,7 +51,11 @@ before(async () => {
   // Empty by default, which is what every earlier case assumed.
   await fs.writeFile(path.join(binDir, 'kitty'), `#!/usr/bin/env bash
 if [ "\${1:-}" = "@" ] && [ "\${2:-}" = "ls" ]; then
-  printf '%s\\n' '[{"tabs":[{"title":"mock-tab","windows":[{"id":${WID},"title":"π ⠹ mock busy (never idle)","pid":424242,"cwd":"/tmp/kitty-wait-cwd"}]}]}]'
+  fg=''
+  if [ -n "\${KITTY_MOCK_OC_SESSION:-}" ]; then
+    fg=',"foreground_processes":[{"pid":424242,"cmdline":["opencode","--session","'"\$KITTY_MOCK_OC_SESSION"'"]}]'
+  fi
+  printf '%s\\n' '[{"tabs":[{"title":"mock-tab","windows":[{"id":${WID},"title":"π ⠹ mock busy (never idle)","pid":424242,"cwd":"/tmp/kitty-wait-cwd"'"$fg"'}]}]}]'
 fi
 if [ "\${1:-}" = "@" ] && [ "\${2:-}" = "get-text" ]; then
   printf '%s\\n' "\${KITTY_MOCK_SCREEN:-}"
@@ -320,7 +324,9 @@ const wAppend = async (file, seq, type, data) => {
   db.close();
 };
 const wSend = (args, file, extraEnv = {}) => run(SCRIPT, args, {
-  env: isolatedEnv({ PATH: `${binDir}:${process.env.PATH}`, XDG_RUNTIME_DIR: queueDir, OPENCODE_TAB_DB: file, ...extraEnv }),
+  // The window's client names its session, as every real OpenCode tab's does:
+  // the directory alone proves nothing (2026-11-29).
+  env: isolatedEnv({ PATH: `${binDir}:${process.env.PATH}`, XDG_RUNTIME_DIR: queueDir, OPENCODE_TAB_DB: file, KITTY_MOCK_OC_SESSION: W_SID, ...extraEnv }),
 }).then(
   (ok) => ({ code: 0, out: ok.stdout, err: ok.stderr }),
   (e) => ({ code: e.code ?? 1, out: e.stdout ?? '', err: e.stderr ?? '' }),

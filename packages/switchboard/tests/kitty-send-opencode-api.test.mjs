@@ -49,8 +49,10 @@ before(async () => {
     `state=${JSON.stringify(stateDir)}`,
     'case "$1/$2" in',
     '  @/ls)',
+    '    if [ -f "$state/windows.json" ]; then cat "$state/windows.json"; exit 0; fi',
     '    pid=$(cat "$state/pid")',
-    `    printf '%s\\n' '[{"tabs":[{"title":"mock","windows":[{"id":${WID},"title":"idle","pid":'$pid',"cwd":"${CWD}"}]}]}]'`,
+    // The window's foreground process is an OpenCode client that names its session.
+    `    printf '%s\\n' '[{"tabs":[{"title":"mock","windows":[{"id":${WID},"title":"idle","pid":'$pid',"cwd":"${CWD}","foreground_processes":[{"pid":'$pid',"cmdline":["/home/x/opencode","--session","${SID}"]}]}]}]}]'`,
     '    ;;',
     '  @/send-text)',
     '    touch "$state/sent"',
@@ -94,6 +96,7 @@ let n = 0;
 beforeEach(async () => {
   n += 1;
   await fs.rm(path.join(stateDir, 'sent'), { force: true });
+  await fs.rm(path.join(stateDir, 'windows.json'), { force: true });
   await fs.rm(ocDb(), { force: true });
   await writeStore();
 });
@@ -295,4 +298,112 @@ test('a stream with no accepted line is a genuine nothing-sent, and the typed pa
   assert.equal(r.code, 3, `${r.out}${r.err}`);
   assert.match(r.err, /typing it into window/);
   assert.equal(await typed(), true);
+});
+
+// ---- several windows, one server, one directory --------------------------
+//
+// `opencode mini` clients started with `--prompt` name no session in argv, and
+// every lane of one brief set shares a directory. The window's session is the
+// one whose first message is the client's own prompt; a window that cannot be
+// proven is refused, never sent to the newest session in the directory.
+const LANES = [
+  { win: 991011, sid: 'ses_laneAlpha0000000000001', brief: 'Read /notes/brief-alpha-lane.md and carry it out in full.' },
+  { win: 991012, sid: 'ses_laneBravo0000000000002', brief: 'Read /notes/brief-bravo-lane.md and carry it out in full.' },
+  { win: 991013, sid: 'ses_laneCharlie00000000003', brief: 'Read /notes/brief-charlie-lane.md and carry it out in full.' },
+];
+const miniArgv = (brief) => ['/home/x/opencode', 'mini', '--server', 'http://127.0.0.1:49374', '--model', 'p/m#high', '--prompt', brief];
+
+const writeLanes = async (extraWindows = [], extraSessions = []) => {
+  const pid = Number(await fs.readFile(path.join(stateDir, 'pid'), 'utf8'));
+  const windows = [...LANES.map((l) => ({ id: l.win, argv: miniArgv(l.brief) })), ...extraWindows].map((w) => ({
+    id: w.id, title: w.title ?? 'lane', pid, cwd: CWD, created_at: (Date.now() - 120_000) * 1e6,
+    foreground_processes: [{ pid: 2_147_000_000, cmdline: w.argv }], // not running: start time unknown, the window's birth bounds from below
+  }));
+  await fs.writeFile(path.join(stateDir, 'windows.json'), JSON.stringify([{ tabs: [{ title: 'mock', windows }] }]));
+  await fs.rm(ocDb(), { force: true });
+  const db = new DatabaseSync(ocDb());
+  db.exec(`CREATE TABLE session_v2 (
+    id TEXT PRIMARY KEY, directory TEXT, model TEXT, parent_id TEXT,
+    time_created INTEGER, time_updated INTEGER, time_idle INTEGER, idle_outcome TEXT)`);
+  db.exec(`CREATE TABLE session_message (
+    id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+    time_created INTEGER, time_updated INTEGER, data TEXT)`);
+  const insS = db.prepare('INSERT INTO session_v2 (id, directory, model, parent_id, time_created, time_updated, time_idle, idle_outcome) VALUES (?,?,?,?,?,?,?,?)');
+  const insM = db.prepare('INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?,?,?,?,?,?,?)');
+  [...LANES, ...extraSessions].forEach((l, i) => {
+    const t = Date.now() - 30_000 + i * 1000;
+    insS.run(l.sid, CWD, '{"id":"m"}', null, t, t, t + 500, 'succeeded');
+    insM.run(`u-${l.sid}`, l.sid, 'user', 1, t, t, JSON.stringify({ time: { created: t }, text: l.brief }));
+    insM.run(`i-${l.sid}`, l.sid, 'idle', 5, t + 500, t + 500, JSON.stringify({ time: { created: t + 500 }, outcome: 'succeeded' }));
+  });
+  db.close();
+};
+
+test('each of several windows on one server and one directory is sent to its own session', async () => {
+  // 2026-11-29: two windows were both told "delivered to session <the newest>".
+  await writeLanes();
+  for (const flags of [[], ['--queue']]) {
+    for (const lane of LANES) {
+      const stub = await startStubServer();
+      const reg = registry(stub);
+      try {
+        const r = await send(['--to', String(lane.win), '--text', `note for ${lane.sid}`, ...flags], { AGENT_SWITCHBOARD_OPENCODE_SERVICE: reg });
+        assert.equal(r.code, 0, `${lane.win} ${flags}: ${r.out}${r.err}`);
+        assert.match(r.err, new RegExp(`delivered to session ${lane.sid} through its OpenCode server`));
+        assert.equal(stub.state.prompts.length, 1);
+        assert.equal(stub.state.prompts[0].sessionId, lane.sid);
+        assert.equal(await typed(), false);
+      } finally {
+        await stub.close();
+      }
+    }
+  }
+});
+
+// Every mode refuses an unproven window up front. A refusal found only after a
+// wait would hold the caller for the whole bound first: a busy window (spinner
+// title) under --wait-idle 30 used to wait it out and end 5, "idle wait ran out".
+test('an unproven window is refused at once in every mode, before any wait', async () => {
+  await writeLanes([
+    { id: 991030, title: '\u280b working', argv: ['/home/x/opencode'] }, // busy title, names no session
+  ]);
+  for (const flags of [['--now'], ['--wait-idle', '30'], ['--deadline', '30'], ['--idle-when', 'NEVER-MATCHES-ANYTHING'], []]) {
+    const stub = await startStubServer();
+    const reg = registry(stub);
+    try {
+      const t0 = Date.now();
+      const r = await send(['--to', '991030', '--text', 'must not land anywhere', '--timeout', '3', ...flags], { AGENT_SWITCHBOARD_OPENCODE_SERVICE: reg });
+      assert.equal(r.code, 19, `${flags}: ${r.out}${r.err}`);
+      assert.ok(Date.now() - t0 < 15_000, `${flags}: refused after ${Date.now() - t0} ms, so it waited first`);
+      assert.match(r.err, /cannot be proven/);
+      assert.equal(stub.state.prompts.length, 0);
+      assert.equal(await typed(), false);
+    } finally {
+      await stub.close();
+    }
+  }
+});
+
+test('a window whose session cannot be proven is refused: nothing posted, nothing typed', async () => {
+  const twin = { sid: 'ses_laneAlphaTwin00000004', brief: LANES[0].brief };
+  await writeLanes([
+    { id: 991020, argv: ['/home/x/opencode'] }, // names no session at all
+    { id: 991021, argv: miniArgv('Read /notes/brief-delta-lane.md and carry it out in full.') }, // opened no session
+  ], [twin]); // and the first lane's brief now opened two sessions
+  for (const win of [991020, 991021, LANES[0].win]) {
+    const stub = await startStubServer();
+    const reg = registry(stub);
+    try {
+      for (const flags of [[], ['--queue']]) {
+        const r = await send(['--to', String(win), '--text', 'must not land anywhere', '--timeout', '3', ...flags], { AGENT_SWITCHBOARD_OPENCODE_SERVICE: reg });
+        assert.equal(r.code, 19, `${win} ${flags}: ${r.out}${r.err}`);
+        assert.match(r.err, /cannot be proven/);
+        assert.match(r.err, /nothing was sent/);
+        assert.equal(stub.state.prompts.length, 0, 'no session was guessed');
+        assert.equal(await typed(), false);
+      }
+    } finally {
+      await stub.close();
+    }
+  }
 });

@@ -29,6 +29,7 @@ import { AGENT_COMM_NAMES, PRESENCE_FILE, PRESENCE_STALE_MS, classifyBeacons, pr
 export { AGENT_COMM_NAMES };
 import { kittyLs, kittyKnownDown, kittyDownMessage } from './kitty-ls.mjs';
 import { isOpencodeSessionId } from './opencode-server.mjs';
+import { defaultOpencodeDb, resolveWindowSession } from './opencode-client-session.mjs';
 import { defaultStorePath, withRetriedStore, pruneRetention } from './store.mjs';
 import { markerSessionFor } from './loka-marker.mjs';
 import { sanitizeSessionId } from './session-id.mjs';
@@ -184,6 +185,15 @@ export const readPresenceBeacons = ({ presenceFile: file, now = Date.now(), incl
   const all = classifyBeacons(raw, { now });
   return includeStale ? all : all.filter(isFreshRow);
 };
+// kitty's created_at is nanoseconds past 2^53, which lib/kitty-ls.mjs keeps as
+// an exact-text JSON object; a rounded double is plenty for comparing instants.
+const nsNumber = (v) => {
+  try {
+    return Number(v !== null && typeof v === 'object' ? JSON.stringify(v) : v) || 0;
+  } catch {
+    return 0;
+  }
+};
 // .tabs[].windows[] only — tab ids and window ids share one number space
 // (see lib/kitty-ls.mjs), so a whole-JSON grep would match a tab. `match`
 // (`id:N`) reads that one window; `fresh` refuses a cached listing.
@@ -195,7 +205,7 @@ export const kittyWindows = ({ fresh = false, match } = {}) => {
     for (const tab of osEntry?.tabs ?? []) {
       for (const w of tab?.windows ?? []) {
         if (typeof w?.id !== 'number') continue;
-        wins.push({ id: w.id, title: w.title ?? '', tabTitle: tab?.title ?? '', pid: w.pid ?? null, cwd: w.cwd ?? null, foreground: w.foreground_processes ?? [] });
+        wins.push({ id: w.id, title: w.title ?? '', tabTitle: tab?.title ?? '', pid: w.pid ?? null, cwd: w.cwd ?? null, foreground: w.foreground_processes ?? [], createdAtNs: nsNumber(w.created_at) });
       }
     }
   }
@@ -384,7 +394,57 @@ const recipientOf = (beacon, windowId) => ({
 });
 
 const resErr = (code, msg) => Object.assign(new Error(msg), { code });
+
+// A session addressed by its OpenCode id: its beacon when one is live, else a
+// recipient made of the id alone. The mailbox key of a beaconless session is
+// only a name for the closed delivery row; nothing reads it.
+const recipientForOpencodeSession = (beacons, sessionId, { windowId = null, cwd = null, sender = null } = {}) => {
+  const own = collapseSameSession(beacons.filter((b) => b.sessionId === sessionId));
+  if (own.length === 1) {
+    if (isSenderBeacon(own[0], sender)) {
+      throw resErr('mailbox-self', `session ${sessionId} is the sender itself — pass the recipient's mailbox key, or use kitty-send.sh for windows without a mailbox consumer`);
+    }
+    return recipientOf(own[0], windowId);
+  }
+  if (own.length > 1) {
+    const keys = own.map((b) => recipientKey({ cwd: b.cwd, sessionId: b.sessionId })).join(', ');
+    throw resErr('mailbox-ambiguous', `session ${sessionId} matches ${own.length} live beacons (${keys}) — pass the recipient's mailbox key instead`);
+  }
+  if (sender?.sessionId != null && sender.sessionId === sessionId) {
+    throw resErr('mailbox-self', `session ${sessionId} is the sender itself`);
+  }
+  return {
+    key: recipientKey({ cwd, sessionId }),
+    cwd,
+    sessionId,
+    windowId,
+    beaconWindowId: null,
+    pid: null,
+    hasConsumer: false,
+    mailboxOnly: false,
+    // No beacon, so no mailbox consumer and no seat to type into by this id:
+    // only its server can deliver (a window target keeps its typed fallback).
+    beaconless: true,
+  };
+};
+
 const resolveWindowRecipient = (beacons, win, sender, { presenceFile: file } = {}) => {
+  // The window's own OpenCode client is the proof of its session. Several
+  // clients can share one server and one directory, so neither a beacon joined
+  // by directory nor the newest session there says which one this window runs
+  // (2026-11-29: notes for two windows were posted to a third's session). A
+  // client whose session cannot be proven is refused here, never guessed.
+  const proof = resolveWindowSession(win, { dbPath: defaultOpencodeDb() });
+  if (proof.client && !proof.unreadable) {
+    if (!proof.id) {
+      throw resErr(
+        'opencode-session-unproven',
+        `window ${win.id} runs an OpenCode client whose session cannot be proven (${proof.reason}: ${proof.why}); nothing was sent — ` +
+        `address the session by its id (--to ses_...) or restart the client with --session`,
+      );
+    }
+    return recipientForOpencodeSession(beacons, proof.id, { windowId: win.id, cwd: win.cwd, sender });
+  }
   // Exact join first: the beacon recorded in this window. Exactly one other
   // session there delivers even when the cwd is shared (a window
   // matched 2 live sessions on one cwd and was unaddressable by window id).
@@ -464,6 +524,9 @@ export const resolveRecipient = (target, { presenceFile: file, senderSessionId =
   const reach = reachableBeacons({ presenceFile: file });
   const roleName = roleFromTarget(target);
   if (roleName != null) return resolveRoleRecipient(roleName, reach);
+  // A bare OpenCode session id addresses that session whether or not it has a
+  // presence beacon (a resumed session has none until its first turn).
+  if (isOpencodeSessionId(target)) return recipientForOpencodeSession(reach.full(), target, { sender });
   // A mailbox key never needs the window check unless no verified or fresh
   // row answers it: only then is a legacy parked row a candidate.
   const keyHit = reach.base.find((b) => recipientKey({ cwd: b.cwd, sessionId: b.sessionId }) === target);

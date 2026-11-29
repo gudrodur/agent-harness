@@ -17,11 +17,13 @@
 # with kitty-send.sh.
 #
 # An OpenCode tab has no per-tab file: since v2.0.29 opencode writes its state
-# into SQLite (opencode.db). The newest top-level `session_v2` row whose
-# `directory` is this window's cwd and which was created no earlier than the
-# window, then the newest decisive `session_message` row for it (`idle`,
-# `user`, `assistant` or `shell`) decides idle/busy, and `lines` is the highest
-# `seq` in that session: the counter a send proof watches grow.
+# into SQLite (opencode.db). The session is the one the window's client is
+# proven to host (its `--session`, or its `--prompt` equal to one session's
+# first message; a client with no proof is unknown reason=opencode-session-*,
+# never the newest session in the directory). Then the newest decisive
+# `session_message` row for it (`idle`, `user`, `assistant` or `shell`) decides
+# idle/busy, and `lines` is the highest `seq` in that session: the counter a
+# send proof watches grow.
 #
 # A window that is neither is state=unknown reason=no-session-file, and the
 # caller falls back to the screen (the spinner), which is the weaker proof.
@@ -191,10 +193,17 @@ read_claude_state() {
 # JOBS_JSON on success and returns 0; on any miss it returns 1 having touched
 # NOTHING, so the caller's own reason (cwd-mismatch, no-session-file) stands.
 #
-# Which session: the newest top-level row in `session_v2` whose directory is
-# this window's cwd and whose time_created is no earlier than the window (5 s
-# of slack for the two clocks), because pty numbers — and therefore this
-# window's pid — are reused by the OS.
+# Which session: the one the window's OpenCode client is proven to host
+# (lib/opencode-client-session.mjs): the client's `--session <id>`, or its
+# `--prompt` equal to the first user message of exactly one session that began
+# no earlier than the client process (its start time from /proc; pty numbers,
+# and so this window's pid, are reused by the OS). The directory is NOT evidence: every lane in one checkout
+# shares it, and the newest session there is some other window's (2026-11-29:
+# two windows were sent to the newest lane's session and told it was
+# delivered). A client with no proof is state=unknown reason=opencode-session-*
+# naming why, with no session; a window that runs no OpenCode client is no
+# claim of this reader's, and an unreadable store is "cannot tell" (return 1).
+#
 # Which state: the newest decisive `session_message` for that session, in the
 # same sense as a decisive transcript row. `idle` is opencode saying the turn
 # finished; a `user` or `assistant` row while it works is busy, and the tool name
@@ -205,37 +214,32 @@ read_claude_state() {
 read_opencode_state() {
   [ -n "${OPENCODE_TAB_DB:-}" ] && [ -r "$OPENCODE_TAB_DB" ] || return 1
   command -v node >/dev/null 2>&1 || return 1
-  SINCE=$(( WCREATED_NS / 1000000 - 5000 ))
-  OC=$(node - "$OPENCODE_TAB_DB" "$WCWD" "$SINCE" "${WPID:-0}" "${TAB_STATE_PROC_DIR:-/proc}" <<'JS' 2>/dev/null
+  # The resolver's one `opencode-client-session:` line (an unreadable store: the
+  # older directory-based choice is in use) is passed on; anything else it
+  # prints on stderr stays quiet, as before.
+  local oc_err oc_rc
+  oc_err=$(mktemp) || return 1
+  RES=$(printf '%s' "$WIN_JSON" | node "$SDIR/../lib/opencode-client-session.mjs" \
+    --db "$OPENCODE_TAB_DB" --window "$WID" --wpid "${WPID:-0}" --proc-dir "$TAB_STATE_PROC_DIR" 2>"$oc_err")
+  oc_rc=$?
+  grep '^opencode-client-session: ' "$oc_err" >&2 || true
+  rm -f "$oc_err"
+  [ "$oc_rc" = 0 ] || return 1
+  [ "$(printf '%s' "$RES" | jq -r '.client // false' 2>/dev/null)" = true ] || return 1
+  [ "$(printf '%s' "$RES" | jq -r '.unreadable // false' 2>/dev/null)" != true ] || return 1
+  OC_SID=$(printf '%s' "$RES" | jq -r '.id // empty' 2>/dev/null)
+  if [ -z "$OC_SID" ]; then
+    STATE=unknown; TOOL="-"; LINES=0; AGE_S=0; SOURCE=""; SESSION=""; LINK_REASON=""
+    REASON=$(printf '%s' "$RES" | jq -r '.reason // "opencode-session-unproven"' 2>/dev/null)
+    JOBS_COUNT="unknown"; JOBS_JSON='"unknown"'
+    return 0
+  fi
+  OC=$(node - "$OPENCODE_TAB_DB" "$OC_SID" <<'JS' 2>/dev/null
 process.emitWarning = () => {};
 const { DatabaseSync } = require('node:sqlite');
-const { readFileSync } = require('node:fs');
-const [db, cwd, since, wpid, procDir] = process.argv.slice(2);
+const [db, sid] = process.argv.slice(2);
 const d = new DatabaseSync(db, { readOnly: true });
-// The session this window runs, when its client says so: a client started with
-// `--session <id>` (or `-s <id>`) is that session's host, and the id is better
-// evidence than a directory, where every seat in one checkout shares the newest
-// row (2026-11-27: windows 10 and 14 were read off window 31's session, which
-// was mid-turn, so both looked busy with empty composers).
-const named = () => {
-  if (!/^\d+$/.test(wpid) || wpid === '0') return null;
-  try {
-    const argv = readFileSync(`${procDir}/${wpid}/cmdline`, 'utf8').split('\0').filter(Boolean);
-    const inline = argv.find((a) => a.startsWith('--session='));
-    const i = argv.findIndex((a) => a === '--session' || a === '-s');
-    const id = inline ? inline.slice('--session='.length) : i >= 0 ? argv[i + 1] : null;
-    return typeof id === 'string' && id.startsWith('ses_') ? id : null;
-  } catch {
-    return null;
-  }
-};
-const namedId = named();
-const byId = namedId
-  ? d.prepare('SELECT id, time_idle FROM session_v2 WHERE id = ? AND parent_id IS NULL').get(namedId)
-  : undefined;
-const s = byId || d
-  .prepare('SELECT id, time_idle FROM session_v2 WHERE directory = ? AND parent_id IS NULL AND time_created >= ? ORDER BY time_created DESC LIMIT 1')
-  .get(cwd, Number(since));
+const s = d.prepare('SELECT id, time_idle FROM session_v2 WHERE id = ? AND parent_id IS NULL').get(sid);
 if (!s) process.exit(1);
 const rows = d
   .prepare('SELECT type, seq, time_created, data FROM session_message WHERE session_id = ? ORDER BY seq DESC, time_created DESC LIMIT 20')

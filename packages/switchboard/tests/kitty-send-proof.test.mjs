@@ -39,17 +39,18 @@ before(async () => {
   const lsJson =
     '[{"tabs":[{"title":"mock","windows":[{"id":' +
     WID +
-    ',"title":TITLEHERE,"pid":PIDHERE,"cwd":"/tmp/kitty-proof-cwd"}]}]}]';
+    ',"title":TITLEHERE,"pid":PIDHERE,"cwd":"/tmp/kitty-proof-cwd"FGHERE}]}]}]';
   const stub = [
     '#!/usr/bin/env bash',
     `state=${JSON.stringify(stateDir)}`,
     'case "$1/$2" in',
     '  @/ls)',
     '    pid=$(cat "$state/pid")',
+    '    fg=$(cat "$state/fg" 2>/dev/null)',
     '    title="idle"',
     '    if [ -f "$state/busy_before" ]; then title="π ⠹ mock busy before"; fi',
     '    if [ -f "$state/sent" ] && [ -f "$state/busy_after" ]; then title="π ⠹ mock working"; fi',
-    "    printf '%s\\n' " + JSON.stringify(lsJson.replace('TITLEHERE', '"$title"').replace('PIDHERE', '"$pid"')),
+    "    printf '%s\\n' " + JSON.stringify(lsJson.replace('TITLEHERE', '"$title"').replace('PIDHERE', '"$pid"').replace('FGHERE', '$fg')),
     '    ;;',
     '  @/send-text)',
     '    touch "$state/sent"',
@@ -78,7 +79,7 @@ after(async () => {
 });
 
 const reset = async (after = null, opts = {}) => {
-  for (const f of ['sent', 'after', 'busy_after', 'busy_before', 'fail_after']) await fs.rm(path.join(stateDir, f), { force: true });
+  for (const f of ['sent', 'after', 'busy_after', 'busy_before', 'fail_after', 'fg']) await fs.rm(path.join(stateDir, f), { force: true });
   if (after) await fs.writeFile(path.join(stateDir, 'after'), after);
   if (opts.busyAfter) await fs.writeFile(path.join(stateDir, 'busy_after'), '');
   if (opts.busyBefore) await fs.writeFile(path.join(stateDir, 'busy_before'), '');
@@ -231,8 +232,9 @@ const writeOcStore = async (rows) => {
     id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
     time_created INTEGER, time_updated INTEGER, data TEXT)`);
   const now = Date.now();
-  // The stub window carries no created_at, so tab-state.sh's pty-reuse
-  // check is skipped and this row is this window's by directory alone.
+  // The window's client names this session, as every real OpenCode tab's does:
+  // a directory alone proves nothing (2026-11-29).
+  await fs.writeFile(path.join(stateDir, 'fg'), `,"foreground_processes":[{"pid":1,"cmdline":["opencode","--session","${OC_SID}"]}]`);
   db.prepare('INSERT INTO session_v2 (id, directory, model, parent_id, time_created, time_updated, time_idle, idle_outcome) VALUES (?,?,?,?,?,?,?,?)')
     .run(OC_SID, '/tmp/kitty-proof-cwd', '{"id":"m","providerID":"opencode"}', null, now, now, now, 'succeeded');
   const ins = db.prepare('INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?,?,?,?,?,?,?)');
