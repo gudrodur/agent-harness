@@ -121,7 +121,7 @@ const warnNoLiveSeats = (seats = listSeats()) => {
   process.stderr.write(`agent-send: no live seats in ${presenceSource()}; that answers for this store only, and AGENT_SWITCHBOARD_DB selects another\n`);
 };
 const usage = () => `Usage:
-  agent-send.mjs --to <window-id|title-substring|mailbox-key> (--text LINE | --file PATH)
+  agent-send.mjs --to <window-id|title-substring|mailbox-key|ses_id> (--text LINE | --file PATH)
                  [--now | --stop | --idle-when REGEX | --queue] [--deadline N] [--no-wait] [--verbose] [--topic SLUG [--topic-window MIN] [--force-topic]]
   agent-send.mjs --read [--as <session-id>]
   agent-send.mjs --cancel --id <row-id> [--to <mailbox-key>]
@@ -1302,6 +1302,16 @@ const main = (argv) => {
   };
   // Delivered, or exited with its own verdict; returns false to fall through.
   deliverThroughServer();
+  // A session addressed by id alone (no beacon) has nothing but its server: no
+  // mailbox consumer reads a row for it and no window is known to type into.
+  if (recipient.beaconless === true && recipient.windowId == null) {
+    die(
+      `session ${recipient.sessionId} has no presence beacon, and ` +
+      (noWait ? '--no-wait does not call its OpenCode server' : 'its OpenCode server did not take the prompt (none answered, or it does not know the session)') +
+      '; nothing was sent and nothing is queued',
+      1,
+    );
+  }
   if (!recipient.hasConsumer && recipient.mailboxOnly !== true) {
     if (recipient.idleMinutes != null) kittyFallback(`seat idle ${recipient.idleMinutes}m, typing to wake it`, recipient.key ?? null);
     // A role's holder is addressed through its mailbox, and the key is known

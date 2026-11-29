@@ -87,6 +87,16 @@
 #      Copilot exited or was killed and a shell is left behind; typing there
 #      would run the message as a shell command. Restart Copilot in the window
 #      or send elsewhere.
+#   19 the window runs an OpenCode client, and no session can be PROVEN to be
+#      the one it hosts — NOTHING WAS SENT. The proof is the client's own
+#      `--session <id>`, or its `--prompt` equal to the first user message of
+#      exactly one session that began after the window. Several clients can
+#      share one server and one directory, so the newest session in the
+#      directory is some other window's: a note posted there was reported as
+#      delivered to the wrong agent (2026-11-29, three notes). The stderr line
+#      names why: opencode-session-unnamed, -prompt-short, -unmatched,
+#      -ambiguous or -missing. Address the session by its id instead
+#      (`agent-send --to ses_...`), or restart the client with `--session`.
 #
 # A composer echo is NOT delivery. An agent TUI's
 # composer collapses a send-text burst into a `[Pasted text #N +M lines]` chip
@@ -738,6 +748,25 @@ case "$TO" in
   *) WID="$TO" ;;
 esac
 
+# Refuse (exit 19, nothing sent) a window that runs an OpenCode client whose
+# session tab-state could not prove: the verdict names a reason
+# opencode-session-*. $1 = the tab-state --json verdict.
+refuse_unproven_opencode() {
+  local js=$1 why detail
+  why=$(printf '%s' "$js" | jq -r '.reason // ""' 2>/dev/null)
+  case "$why" in
+    opencode-session-*)
+      detail=""
+      case "$why" in
+        opencode-session-unnamed) detail="its client names no --session and carries no --prompt" ;;
+        opencode-session-prompt-short) detail="its client's --prompt is too short to identify one session" ;;
+        opencode-session-unmatched) detail="no session opened with its client's --prompt after the window began" ;;
+        opencode-session-ambiguous) detail="more than one session opened with its client's --prompt after the window began" ;;
+        opencode-session-missing) detail="the session its client names is not in the OpenCode store" ;;
+      esac
+      die "window $WID runs an OpenCode client whose session cannot be proven ($why: ${detail:-no proof}); nothing was sent. Sending to the newest session in its directory would reach another window's agent: address the session by id (agent-send --to ses_...) or restart the client with --session" 19 ;;
+  esac
+}
 # An OpenCode tab's session, as `opencode:<sid>`, or exit 1 when the window is
 # not an OpenCode tab (or its state cannot be read). One read serves the API
 # route below and the typed fallback's proof further down.
@@ -881,9 +910,15 @@ fi
 # of a detached waiter polling a screen that may never go idle (a seat looping
 # inside one turn never does). The drain also folds anything the inbox still
 # holds as `queue` into one combined steer, so no note waits for a turn end.
-if [ "$QUEUE" = 1 ] && oc=$(opencode_tab_session "$WID"); then
-  OPENCODE_TAB_PID=$(opencode_tab_pid "$WID" 2>/dev/null) || OPENCODE_TAB_PID=""
-  opencode_api_send "${oc#opencode:}" steer drain || true
+if [ "$QUEUE" = 1 ] && qjs=$(tab_state_json "$WID" "${WREC:-}"); then
+  refuse_unproven_opencode "$qjs"
+  oc=$(printf '%s' "$qjs" | jq -r '.session // ""' 2>/dev/null)
+  case "$oc" in
+    opencode:?*)
+      OPENCODE_TAB_PID=$(printf '%s' "$qjs" | jq -r '.pid // 0' 2>/dev/null)
+      case "$OPENCODE_TAB_PID" in ''|*[!0-9]*|0) OPENCODE_TAB_PID="" ;; esac
+      opencode_api_send "${oc#opencode:}" steer drain || true ;;
+  esac
 fi
 
 # --queue: hand the wait to a detached waiter and return. The waiter is this
@@ -1092,6 +1127,7 @@ if claude_json=$(claude_session_json "$WID" "$pre_rec"); then
   CLAUDE_HEAD=$(printf '%s' "$TEXT" | cut -c1-40 | tr -d '[:space:]')
 fi
 if [ "$CLAUDE_TAB" = 0 ] && state_json=$(tab_state_json "$WID" "$pre_rec"); then
+  refuse_unproven_opencode "$state_json"
   st=$(printf '%s' "$state_json" | jq -r '.state' 2>/dev/null)
   if [ "$st" = "busy" ] || [ "$st" = "idle" ]; then
     TAB_SESSION=$(printf '%s' "$state_json" | jq -r '.session' 2>/dev/null)

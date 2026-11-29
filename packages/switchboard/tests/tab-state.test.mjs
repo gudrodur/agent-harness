@@ -51,6 +51,7 @@ before(async () => {
     '  created=$(cat "$state/created" 2>/dev/null || date +%s%N)',
     '  fg=\'[]\'',
     '  [ -f "$state/claude-pid" ] && fg=$(printf \'[{"pid":%s,"cmdline":["/usr/bin/claude"]}]\' "$(cat "$state/claude-pid")")',
+    '  [ -f "$state/oc-client" ] && fg=$(printf \'[{"pid":%s,"cmdline":%s}]\' "$pid" "$(cat "$state/oc-client")")',
     `  printf '[{"tabs":[{"title":"mock","windows":[{"id":${WID},"title":"mock","pid":%s,"cwd":${JSON.stringify(WCWD)},"created_at":%s,"foreground_processes":%s}]}]}]\\n' "$pid" "$created" "$fg"`,
     '  exit 0',
     'fi',
@@ -70,9 +71,13 @@ after(async () => {
 
 const clearLinks = async () => {
   for (const f of await fs.readdir(sessDir)) {
-    if (f === 'no-window' || f === 'claude-pid' || f === 'down' || f === 'ls-calls' || f === 'screen') await fs.rm(path.join(sessDir, f), { force: true });
+    if (f === 'no-window' || f === 'claude-pid' || f === 'oc-client' || f === 'down' || f === 'ls-calls' || f === 'screen') await fs.rm(path.join(sessDir, f), { force: true });
   }
 };
+
+// The window's foreground process is an OpenCode client with this argv, as `kitty @ ls` lists it.
+const setClient = (argv) => fs.writeFile(path.join(sessDir, 'oc-client'), JSON.stringify(argv));
+const clientOf = (sid) => ['/home/x/opencode', '--session', sid];
 
 const runScript = async (args, extraEnv = {}) => {
   try {
@@ -166,6 +171,7 @@ const ocAssistant = (seq, ts, tool) => ({
 
 test('a trailing opencode assistant row with a tool call reports busy tool=shell source=opencode-db', async () => {
   await clearLinks();
+  await setClient(clientOf(OC_SID));
   const t = nowMs();
   const { dir, file } = await writeOpenCodeDb([ocUser('carry it out', 4, t - 9000), ocAssistant(11, t - 1000, 'shell')]);
   try {
@@ -189,6 +195,7 @@ test('a trailing opencode assistant row with a tool call reports busy tool=shell
 
 test('a trailing opencode idle row reports idle tool=- jobs=0 source=opencode-db', async () => {
   await clearLinks();
+  await setClient(clientOf(OC_SID));
   const t = nowMs();
   const { dir, file } = await writeOpenCodeDb([
     ocUser('carry it out', 4, t - 9000), ocAssistant(11, t - 5000, 'shell'), ocIdle(12, t - 1000),
@@ -216,6 +223,7 @@ test('a trailing opencode shell row after an idle turn is background work, not a
   // after the turn's `idle`. Reading the newest row as decisive made every such
   // seat busy for ever, and a queued send waited 3,860 s on two empty composers.
   await clearLinks();
+  await setClient(clientOf(OC_SID));
   const t = nowMs();
   const { dir, file } = await writeOpenCodeDb([
     ocUser('carry it out', 4, t - 9000), ocAssistant(11, t - 5000, 'shell'), ocIdle(12, t - 4000),
@@ -257,13 +265,132 @@ test('an opencode window is read off the session its client names, not the newes
     assert.equal(r.code, 0, `${r.out}${r.err}`);
     assert.match(r.out, /state=idle/, 'the named session is idle even though the newest in the directory is busy');
     assert.match(r.out, new RegExp(`session=opencode:${OC_SID}`));
-    // Without the client's argv the directory rule still applies.
+    // A client that names no session is never read off the directory: the
+    // newest session there is some other window's.
     await fs.rm(path.join(procDir, String(process.pid)), { recursive: true, force: true });
-    const fallback = await runScript([WID], { OPENCODE_TAB_DB: file, TAB_STATE_PROC_DIR: procDir });
-    assert.match(fallback.out, /state=busy/, 'the fallback reads the newest session in the directory');
+    await setClient(['/home/x/opencode']);
+    const bare = await runScript([WID], { OPENCODE_TAB_DB: file, TAB_STATE_PROC_DIR: procDir });
+    assert.match(bare.out, /state=unknown/);
+    assert.match(bare.out, /reason=opencode-session-unnamed/);
+    assert.doesNotMatch(bare.out, /ses_newer/);
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
     await fs.rm(procDir, { recursive: true, force: true });
+  }
+});
+
+// Several `opencode mini` clients share one server and one directory, each
+// started as `opencode mini --server <url> --prompt "<brief>"` with no
+// `--session`. The server stores the prompt as the session's first user
+// message, which is the one proof binding such a client to its session.
+const BRIEF_A = 'Read /notes/brief-alpha-lane.md and carry it out in full.';
+const BRIEF_B = 'Read /notes/brief-bravo-lane.md and carry it out in full.';
+const BRIEF_C = 'Read /notes/brief-charlie-lane.md and carry it out in full.';
+const miniOf = (brief) => ['/home/x/opencode', 'mini', '--server', 'http://127.0.0.1:49374', '--model', 'p/m#high', '--prompt', brief];
+
+// A store with one top-level session per entry, each opened by its brief, the
+// last one newest. `at` is the creation time of the first.
+const writeLaneStore = async (lanes, { base = Date.now() - 20_000 } = {}) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'tabstate-lanes-'));
+  const file = path.join(dir, 'opencode.db');
+  const db = new DatabaseSync(file);
+  db.exec(`CREATE TABLE session_v2 (
+    id TEXT PRIMARY KEY, directory TEXT, model TEXT, parent_id TEXT,
+    time_created INTEGER, time_updated INTEGER, time_idle INTEGER, idle_outcome TEXT)`);
+  db.exec(`CREATE TABLE session_message (
+    id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+    time_created INTEGER, time_updated INTEGER, data TEXT)`);
+  const insS = db.prepare('INSERT INTO session_v2 (id, directory, model, parent_id, time_created, time_updated, time_idle, idle_outcome) VALUES (?,?,?,?,?,?,?,?)');
+  const insM = db.prepare('INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?,?,?,?,?,?,?)');
+  lanes.forEach((l, i) => {
+    const t = base + i * 1000;
+    insS.run(l.id, WCWD, '{"id":"m"}', null, t, t, t + 500, 'succeeded');
+    insM.run(`u-${l.id}`, l.id, 'user', 1, t, t, JSON.stringify({ time: { created: t }, text: l.brief }));
+    insM.run(`i-${l.id}`, l.id, 'idle', 2 + i, t + 500, t + 500, JSON.stringify({ time: { created: t + 500 }, outcome: 'succeeded' }));
+  });
+  db.close();
+  return { dir, file };
+};
+
+test('a mini client is read off the session its --prompt opened, not the newest in the directory', async () => {
+  // 2026-11-29: three lanes were started in one directory within seconds. Two
+  // windows were read as the newest lane's session and their notes went there.
+  await clearLinks();
+  await fs.writeFile(path.join(sessDir, 'created'), String((Date.now() - 60_000) * 1e6));
+  const { dir, file } = await writeLaneStore([
+    { id: 'ses_laneAlpha0000000000001', brief: BRIEF_A },
+    { id: 'ses_laneBravo0000000000002', brief: BRIEF_B },
+    { id: 'ses_laneCharlie00000000003', brief: BRIEF_C },
+  ]);
+  try {
+    for (const [brief, want] of [[BRIEF_A, 'ses_laneAlpha0000000000001'], [BRIEF_B, 'ses_laneBravo0000000000002'], [BRIEF_C, 'ses_laneCharlie00000000003']]) {
+      await setClient(miniOf(brief));
+      const j = JSON.parse((await runScript([WID, '--json'], { OPENCODE_TAB_DB: file })).out);
+      assert.equal(j.session, `opencode:${want}`, `the brief ${brief} opened ${want}`);
+      assert.equal(j.state, 'idle');
+    }
+  } finally {
+    await fs.writeFile(path.join(sessDir, 'created'), createdNs());
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a prompt that matches no session, or two, is unproven and names no session', async () => {
+  await clearLinks();
+  await fs.writeFile(path.join(sessDir, 'created'), String((Date.now() - 60_000) * 1e6));
+  const { dir, file } = await writeLaneStore([
+    { id: 'ses_laneAlpha0000000000001', brief: BRIEF_A },
+    { id: 'ses_laneRerun0000000000002', brief: BRIEF_A },
+    { id: 'ses_laneBravo0000000000003', brief: BRIEF_B },
+  ]);
+  try {
+    await setClient(miniOf(BRIEF_A));
+    const twice = JSON.parse((await runScript([WID, '--json'], { OPENCODE_TAB_DB: file })).out);
+    assert.equal(twice.state, 'unknown');
+    assert.equal(twice.session, '');
+    assert.match(twice.reason, /^opencode-session-ambiguous/);
+    await setClient(miniOf(BRIEF_C));
+    const none = JSON.parse((await runScript([WID, '--json'], { OPENCODE_TAB_DB: file })).out);
+    assert.equal(none.state, 'unknown');
+    assert.equal(none.session, '');
+    assert.match(none.reason, /^opencode-session-/);
+  } finally {
+    await fs.writeFile(path.join(sessDir, 'created'), createdNs());
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a session older than the window is not what its prompt opened', async () => {
+  // The same brief run again later: the earlier session has the same first
+  // message but began before this window did.
+  await clearLinks();
+  const { dir, file } = await writeLaneStore([
+    { id: 'ses_laneOld000000000000001', brief: BRIEF_A },
+    { id: 'ses_laneNew000000000000002', brief: BRIEF_A },
+  ], { base: Date.now() - 600_000 });
+  // Move the second session to just after the window was created.
+  const db = new DatabaseSync(file);
+  db.prepare('UPDATE session_v2 SET time_created = ? WHERE id = ?').run(Date.now() + 1000, 'ses_laneNew000000000000002');
+  db.close();
+  try {
+    await setClient(miniOf(BRIEF_A));
+    const j = JSON.parse((await runScript([WID, '--json'], { OPENCODE_TAB_DB: file })).out);
+    assert.equal(j.session, 'opencode:ses_laneNew000000000000002');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a window that runs no OpenCode client is not given a session by its directory', async () => {
+  await clearLinks();
+  await fs.writeFile(path.join(sessDir, 'oc-client'), JSON.stringify(['/usr/bin/bash']));
+  const { dir, file } = await writeLaneStore([{ id: 'ses_laneAlpha0000000000001', brief: BRIEF_A }], { base: Date.now() + 1000 });
+  try {
+    const r = await runScript([WID], { OPENCODE_TAB_DB: file });
+    assert.match(r.out, /state=unknown/);
+    assert.match(r.out, /reason=no-session-file/);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
   }
 });
 
@@ -272,6 +399,7 @@ test('--watch reports an opencode tab\'s transitions from opencode.db', async ()
   // a tab that starts as a non-tab must be re-identified), and it is the mode a
   // supervisor actually leaves running.
   await clearLinks();
+  await setClient(clientOf(OC_SID));
   const t = nowMs();
   const { dir, file } = await writeOpenCodeDb([ocUser('carry it out', 4, t - 9000), ocIdle(12, t - 1000)]);
   const child = spawn(SCRIPT, [WID, '--watch', '--interval=1'], {
