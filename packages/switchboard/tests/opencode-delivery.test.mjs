@@ -201,7 +201,8 @@ test('a prompt held in the session inbox is delivered, not unproven', async () =
     assert.equal(r.answer?.ok, true);
     assert.equal(r.answer?.proof, 'inbox');
     assert.equal(r.answer?.messageId, stub.state.prompts[0].messageId);
-    assert.deepEqual(stub.state.inboxReads.map((x) => x.sessionId), [SID]);
+    // The read that found the item, and the one re-read that checks an idle seat has not just consumed it.
+    assert.deepEqual(stub.state.inboxReads.map((x) => x.sessionId), [SID, SID]);
     assert.deepEqual(stub.state.reads, [], 'an unconsumed item is not looked for in the message log');
   } finally {
     await stub.close();
@@ -331,7 +332,7 @@ test('the tab own server takes the prompt before the shared registry', async () 
     assert.equal(r.code, 0, r.err);
     assert.equal(r.answer?.server, own.url);
     assert.equal(own.state.prompts.length, 1);
-    assert.equal(own.state.inboxReads.length, 1);
+    assert.equal(own.state.inboxReads.length, 2, 'the proof read and its one re-read, both on the tab\'s own server');
     assert.equal(shared.state.prompts.length, 0, 'the shared server must not take a prompt it cannot deliver');
   } finally {
     await own.close();
@@ -576,7 +577,11 @@ test('agent-send reports a prompt still in the seat inbox as queued, exit 8, not
   try {
     const r = await runSend(['--to', KEY, '--text', 'read when your tool call ends'], agentEnv(reg));
     assert.equal(r.code, 8, `${r.out}${r.err}`);
-    assert.match(r.err, /queued in .*steering inbox until its current tool call ends/);
+    // True for a busy seat and for an idle one: the steer is not consumed yet,
+    // whatever the seat is doing. A busy-only reason ("until its current tool
+    // call ends") told the reader of an idle seat something false.
+    assert.match(r.err, /queued in .*steering inbox, not consumed yet/);
+    assert.doesNotMatch(r.err, /tool call/);
     assert.match(r.err, /not lost, do not resend/);
     assert.doesNotMatch(r.err, /delivered to/);
     assert.equal(stub.state.prompts.length, 1);
@@ -588,6 +593,52 @@ test('agent-send reports a prompt still in the seat inbox as queued, exit 8, not
     assert.ok(msg, 'the send left a message row');
     assert.equal(rows.find((x) => x && x.ack === msg.id)?.deliveredAs, 'api');
     assert.equal(msg.messageId, stub.state.prompts[0].messageId);
+  } finally {
+    await stub.close();
+  }
+});
+
+// The prompt's answer comes back milliseconds after the POST. A steer sent to an
+// IDLE seat starts a run, so the item is still in the inbox at the first read
+// and gone at the next: exit 8 for it claimed a wait that was not there. One
+// re-read after a short wait is what separates the two.
+test('a steer the idle seat consumes between two reads is delivered, exit 0, not queued', async () => {
+  // agent-send's call drains first, which is the inbox's first read; the proof is the second.
+  const stub = await startStubServer({ inbox: true, consumeAfterInboxReads: 2 });
+  const reg = writeRegistry(dir, stub.port, stub.password, { file: path.join(dir, 'reg-idle.json') });
+  writeBeacon();
+  try {
+    const r = await runSend(['--to', KEY, '--text', 'wake up and carry on'], agentEnv(reg));
+    assert.equal(r.code, 0, `${r.out}${r.err}`);
+    assert.match(r.err, /delivered to .* through its OpenCode server/);
+    assert.doesNotMatch(r.err, /queued in/);
+    assert.equal(stub.state.inboxReads.length, 3, 'the drain read, the proof read, and the one re-read');
+    assert.deepEqual(stub.state.reads.map((x) => x.messageId), [stub.state.prompts[0].messageId], 'the consumed item is proven from the message log');
+  } finally {
+    await stub.close();
+  }
+});
+
+test('a steer still in the inbox at the re-read stays queued, exit 8, after exactly one re-read', async () => {
+  const stub = await startStubServer({ inbox: true });
+  const reg = writeRegistry(dir, stub.port, stub.password, { file: path.join(dir, 'reg-busy.json') });
+  writeBeacon();
+  try {
+    const r = await runSend(['--to', KEY, '--text', 'a seat deep in a tool call'], agentEnv(reg));
+    assert.equal(r.code, 8, `${r.out}${r.err}`);
+    assert.equal(stub.state.inboxReads.length, 3, 'the drain read, the proof read, one re-read: no polling loop');
+  } finally {
+    await stub.close();
+  }
+});
+
+test('the prompt entry answers proof "message" for a steer consumed between its two inbox reads', async () => {
+  const stub = await startStubServer({ inbox: true, consumeAfterInboxReads: 1 });
+  const reg = writeRegistry(dir, stub.port, stub.password, { file: path.join(dir, 'reg-entry-idle.json') });
+  try {
+    const r = await runEntry(['send', '--session', SID, '--text', 'wake up'], { AGENT_SWITCHBOARD_OPENCODE_SERVICE: reg });
+    assert.equal(r.code, 0, r.err);
+    assert.equal(r.answer?.proof, 'message');
   } finally {
     await stub.close();
   }
@@ -652,6 +703,64 @@ test('agent-send --file over 8 KB to an OpenCode seat keeps the pointer form', a
   } finally {
     await stub.close();
   }
+});
+
+// The inline form is a promise about BYTES, not characters, and about text: a
+// file the server could not carry back byte for byte keeps the pointer.
+const sendFileNote = async (name, bytes) => {
+  const stub = await startStubServer();
+  const reg = writeRegistry(dir, stub.port, stub.password, { file: path.join(dir, `reg-${name}.json`) });
+  writeBeacon();
+  const notes = path.join(dir, `notes-${n}`);
+  const src = path.join(dir, `${name}-${n}.md`);
+  fs.writeFileSync(src, bytes);
+  try {
+    const r = await runSend(['--to', KEY, '--file', src], agentEnv(reg, { AGENT_SWITCHBOARD_NOTES_DIR: notes }));
+    assert.equal(r.code, 0, `${r.out}${r.err}`);
+    return { posted: stub.state.prompts[0].body.text, notes, copies: fs.readdirSync(notes) };
+  } finally {
+    await stub.close();
+  }
+};
+const POINTER = /read .*, a note written for you/;
+
+test('--file of exactly 8192 bytes is sent inline, 8193 bytes keeps the pointer', async () => {
+  const at = Buffer.from(`${'a'.repeat(8191)}\n`);
+  assert.equal(at.length, 8192);
+  const inline = await sendFileNote('edge-at', at);
+  assert.ok(inline.posted.includes('a'.repeat(8191)), 'the whole file is in the note');
+  assert.doesNotMatch(inline.posted, POINTER);
+  const over = Buffer.from(`${'a'.repeat(8192)}\n`);
+  assert.equal(over.length, 8193);
+  const pointer = await sendFileNote('edge-over', over);
+  assert.match(pointer.posted, POINTER);
+  assert.ok(!pointer.posted.includes('a'.repeat(100)));
+});
+
+test('--file size is counted in bytes: a multibyte file under 8192 characters but over 8192 bytes keeps the pointer', async () => {
+  const fits = Buffer.from('þ'.repeat(4096), 'utf8');
+  assert.equal(fits.length, 8192);
+  const inline = await sendFileNote('multi-fits', fits);
+  assert.ok(inline.posted.includes('þ'.repeat(4096)), 'a multibyte file under the byte limit travels intact');
+  const over = Buffer.from('þ'.repeat(4097), 'utf8');
+  assert.ok(over.length > 8192 && over.toString('utf8').length < 8192);
+  const pointer = await sendFileNote('multi-over', over);
+  assert.match(pointer.posted, POINTER);
+});
+
+test('--file holding a NUL byte keeps the pointer', async () => {
+  const r = await sendFileNote('nul', Buffer.from('before\0after\n'));
+  assert.match(r.posted, POINTER);
+  assert.ok(!r.posted.includes('before'));
+});
+
+test('--file that does not round-trip as UTF-8 keeps the pointer, so no byte is changed on the way', async () => {
+  const bad = Buffer.concat([Buffer.from('caf'), Buffer.from([0xe9, 0xff, 0xfe]), Buffer.from(' latin-1\n')]);
+  assert.notDeepEqual(Buffer.from(bad.toString('utf8'), 'utf8'), bad, 'the fixture really is not valid UTF-8');
+  const r = await sendFileNote('latin1', bad);
+  assert.match(r.posted, POINTER);
+  assert.ok(!r.posted.includes('\ufffd'), 'no replacement character reached the seat');
+  assert.deepEqual(fs.readFileSync(path.join(r.notes, r.copies[0])), bad, 'the durable copy holds the original bytes');
 });
 
 // A `queue` delivery waits for the end of the current work, which a seat

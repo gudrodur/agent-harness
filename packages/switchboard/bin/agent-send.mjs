@@ -240,7 +240,8 @@ const usage = () => `Usage:
         and could not prove it
     8   pending in the target's steering queue until the tool boundary, not
         lost; do not resend (an OpenCode seat whose server still holds the
-        steer in the session's inbox: the agent has not read it yet)
+        steer in the session's inbox at two reads a moment apart: the agent
+        has not read it yet, busy or idle)
     10  typed but not proven submitted (kitty-send reached the window, no
         session row proves submission): look at the window, never resend blind
     16  typed, not proven submitted: a slash command still sits in the composer
@@ -780,9 +781,12 @@ const main = (argv) => {
     pendingRowId = randomUUID();
     file = path.join(notesDir(), `${pendingRowId}.md`);
     text = `${fileNote(file)} Message id: ${pendingRowId}. Source: ${source}.`;
-    if (copyBytes.length <= INLINE_NOTE_MAX_BYTES && !copyBytes.includes(0)) {
+    // Text only: a NUL byte, or bytes that do not survive a UTF-8 round trip
+    // (a latin-1 file would reach the seat with replacement characters), keep the pointer.
+    const asText = copyBytes.length <= INLINE_NOTE_MAX_BYTES && !copyBytes.includes(0) ? copyBytes.toString('utf8') : null;
+    if (asText != null && Buffer.from(asText, 'utf8').equals(copyBytes)) {
       inlineNote = `Note from ${senderLabel()}, sent as a file; its text follows. Use absolute paths and 'git -C <dir> ...'; do NOT rely on 'cd'.\n\n` +
-        `${copyBytes.toString('utf8').replace(/\s+$/, '')}\n\n` +
+        `${asText.replace(/\s+$/, '')}\n\n` +
         `(The same note is on disk at ${file}. Message id: ${pendingRowId}. Source: ${source}.)`;
     }
   }
@@ -1266,8 +1270,8 @@ const main = (argv) => {
       if (answer.proof === 'inbox') {
         const since = answer.queuedAt ? `queued ${answer.queuedAt}` : 'queued just now';
         verdict(
-          `agent-send: queued in ${to}'s steering inbox until its current tool call ends (${since}); not lost, do not resend (message ${answer.messageId}, ${delivery}; id ${row.id}; exit 8)\n`,
-          `agent-send: queued for ${to}: POST /api/session/${recipient.sessionId}/prompt with delivery ${delivery} in ${recipient.cwd ?? '(no directory)'}, message ${answer.messageId} is still in the session's inbox (${since}), so the agent has not read it; a steer lands at the next tool boundary; row ${row.id} in ${mailboxPath(recipient.key)} is closed as api, not lost, do not resend (exit 8)\n`,
+          `agent-send: queued in ${to}'s steering inbox, not consumed yet (${since}); the seat takes it before its next model call; not lost, do not resend (message ${answer.messageId}, ${delivery}; id ${row.id}; exit 8)\n`,
+          `agent-send: queued for ${to}: POST /api/session/${recipient.sessionId}/prompt with delivery ${delivery} in ${recipient.cwd ?? '(no directory)'}, message ${answer.messageId} was still in the session's inbox at two reads (${since}), so the agent has not read it; a steer lands before the agent's next model call (a busy seat: at its next tool boundary); row ${row.id} in ${mailboxPath(recipient.key)} is closed as api, not lost, do not resend (exit 8)\n`,
         );
         process.exit(8);
       }
