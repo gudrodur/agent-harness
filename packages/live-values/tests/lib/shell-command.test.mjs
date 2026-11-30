@@ -557,9 +557,12 @@ test("shellWordsDetailed gives pattern, operatorAt and procSubAt of the joined w
     [`'a${J}b'<(c)`, `a${J}b<(c)`, false, true, false, [], [4]],
     [`"$(printf 'a${J}b')">f`, `$(printf 'a${J}b')>f`, false, true, false, [16], []],
   ];
-  for (const [input, word, bareStart, expands, pattern, operatorAt, procSubAt] of cases) {
-    assert.deepEqual(shell.shellWordsDetailed(input), [{ word, bareStart, expands, pattern, operatorAt, procSubAt }], JSON.stringify(input));
-  }
+  // `split`: the rows whose word starts a bare `$` expansion ($$*, $?, ${a,b}, $$\>g, $$*>g).
+  const splitRows = new Set([9, 10, 11, 12, 13]);
+  cases.forEach(([input, word, bareStart, expands, pattern, operatorAt, procSubAt], k) => {
+    const split = splitRows.has(k);
+    assert.deepEqual(shell.shellWordsDetailed(input), [{ word, bareStart, expands, pattern, split, operatorAt, procSubAt }], JSON.stringify(input));
+  });
 });
 
 test("joinContinuations removes a pair where bash does and keeps it where bash does", () => {
@@ -708,4 +711,35 @@ test("shellWordsDetailed: an extglob is a pattern, and so is a glob after $$ or 
   assert.deepEqual(flags("$$ $? $* ${A} $@( $$$* $?( $${x,y}"), [
     [true, false], [true, false], [true, false], [true, false], [true, false], [true, false], [true, false], [true, false],
   ]);
+});
+
+// A gate that resolves a variable to judge a path must know when bash would split that value
+// into several words: `rm $D` with D='a b' removes a and b.
+test("shellWordsDetailed marks a word whose expansion bash may split into several words", () => {
+  const split = (s) => shell.shellWordsDetailed(s).map(({ word, split }) => [word, split]);
+  assert.deepEqual(split("$X ${X} a$X/b $(pwd) `pwd` $1 $@ $* ${a[@]}"), [
+    ["$X", true], ["${X}", true], ["a$X/b", true], ["$(pwd)", true], ["`pwd`", true],
+    ["$1", true], ["$@", true], ["$*", true], ["${a[@]}", true],
+  ]);
+  // Quoted, escaped, ANSI-C or literal: one word, whatever the value holds.
+  assert.deepEqual(split("\"$X\" '$X' \\$X $'a b' plain \"$*\" \"${#a[@]}\" \"${X@Q}\""), [
+    ["$X", false], ["$X", false], ["$X", false], ["$a b", false], ["plain", false], ["$*", false], ["${#a[@]}", false], ["${X@Q}", false],
+  ]);
+  // In double quotes `$@`, `${a[@]}`, `${!a[@]}` and `${!p@}` still give one word per element.
+  assert.deepEqual(split("\"$@\" \"x${a[@]}\" \"${!a[@]}\" \"${!p@}\" \"${@:2}\""), [
+    ["$@", true], ["x${a[@]}", true], ["${!a[@]}", true], ["${!p@}", true], ["${@:2}", true],
+  ]);
+});
+
+// Checked against bash itself: with values that hold blanks, a word not marked `split` is one word.
+test("a word shellWordsDetailed does not mark as split is one word to bash", () => {
+  const prelude = "set -- 'a b' 'c d'; X='p q'; a=('e f' 'g h'); pa='i j'; pb=k; ";
+  const words = ["$X", '"$X"', "'$X'", "\\$X", '"$*"', '"${#a[@]}"', '"${X@Q}"', '"$@"', '"${a[@]}"', '"${!p@}"', "$(echo a b)", "`echo a b`", "${a[@]}"];
+  for (const word of words) {
+    const [d] = shell.shellWordsDetailed(word);
+    const ran = spawnSync("bash", ["-c", `${prelude}printf '%s\\0' ${word} | tr -cd '\\0' | wc -c`], { encoding: "utf8", timeout: 5000, cwd: tmpdir() });
+    const count = Number(ran.stdout.trim());
+    if (d.split) assert.ok(count > 1, `${word} is marked split, and bash splits it with these values`);
+    else assert.equal(count, 1, `bash splits ${word}, which is not marked split`);
+  }
 });
