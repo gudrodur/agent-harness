@@ -264,3 +264,16 @@ test('after a reopen another session still needs --take-over', (t) => {
   assert.equal(taken.status, 0, `${taken.stdout}${taken.stderr}`);
   assert.equal(withDb((db) => roleHolder(db, 'lane-one')).session_id, OTHER);
 });
+
+test('a busy store ends --claim-role with one line, not a stack trace', () => {
+  const blocker = openStore(dbPath);
+  try {
+    blocker.run('BEGIN IMMEDIATE'); // another process holds the write lock
+    const r = send(claimArgs(), { AGENT_SWITCHBOARD_BUSY_TIMEOUT_MS: '50' });
+    assert.equal(r.status, 1, `${r.stdout}${r.stderr}`);
+    assert.match(r.stderr, /^agent-send: --claim-role: the store is busy, nothing was claimed; try again\n$/);
+  } finally {
+    try { blocker.run('ROLLBACK'); } catch { /* already ended */ }
+    blocker.close();
+  }
+});

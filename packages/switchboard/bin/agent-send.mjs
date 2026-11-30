@@ -93,7 +93,7 @@ import { senderSessionIdFromEnv } from '../lib/session-id.mjs';
 import { nextDelay } from '../lib/backoff.mjs';
 import { claimRole, describeReopen, SEAT_CLOSED, releaseRole, validateRoleName, withRolesDb } from '../lib/seat-roles.mjs';
 import { recordHandover } from '../lib/seat-handover.mjs';
-import { defaultStorePath } from '../lib/store.mjs';
+import { defaultStorePath, isStoreBusy } from '../lib/store.mjs';
 import { typingVerdict, proofVerdict, endingVerdict, windowIsBusy as recordIsBusy, PROVEN, REFUSED, ENDING_BACKGROUND } from '../lib/typing-proof.mjs';
 
 // --verbose / AGENT_SEND_VERBOSE: the trace of every step. Off, only the final
@@ -697,6 +697,9 @@ const main = (argv) => {
       // released its roles and it cannot take one back (lib/seat-roles.mjs
       // closeSeat). Refuse like any other claim the store would not make.
       if (e?.code === SEAT_CLOSED) die(`--claim-role refused: ${e.message}`, 11);
+      // The claim is one write transaction, so a store another process holds past the
+      // busy timeout fails it whole: nothing was claimed, and trying again is safe.
+      if (isStoreBusy(e)) die('--claim-role: the store is busy, nothing was claimed; try again');
       throw e;
     }
     if (outcome.refused) {
