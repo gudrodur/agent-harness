@@ -157,25 +157,34 @@ export const roleClaimsForSession = (db, sessionId) =>
 // not the reopen. The guard runs before the roles are deleted, and the upsert
 // keeps the higher ts, so two closers that read the row before either wrote
 // cannot rewind it either.
+//
+// Like claimRole, the whole close is ONE write transaction (BEGIN IMMEDIATE): the
+// role delete and the closure land together, so a claim from the same session
+// that another process commits between them (the first close of a session has no
+// row to refuse it yet) waits for the close and is then judged against it. Inside a
+// caller's transaction it joins that one (lib/store.mjs transaction), so a marker row
+// and its close can commit together.
 export const closeSeat = (db, { sessionId, markerId = null, now = Date.now() } = {}) => {
   if (sessionId == null || sessionId === '') throw new Error('closeSeat needs a session id');
-  const record = seatCloseRecord(db, sessionId);
-  if (record != null && Number(now) <= Number(record.ts)) {
-    return { sessionId: String(sessionId), ended: [], ignored: true };
-  }
-  const ended = rolesForSession(db, sessionId);
-  db.run('DELETE FROM seat_roles WHERE session_id = ?', String(sessionId));
-  // (Every right-hand side reads the row as it was before this statement.)
-  db.run(
-    `INSERT INTO seat_closed (session_id, ts, marker_id, reopened_at, reopen_proof) VALUES (?, ?, ?, NULL, NULL)
-     ON CONFLICT (session_id) DO UPDATE SET
-       marker_id = CASE WHEN excluded.ts > seat_closed.ts THEN excluded.marker_id ELSE seat_closed.marker_id END,
-       reopened_at = CASE WHEN excluded.ts > seat_closed.ts THEN NULL ELSE seat_closed.reopened_at END,
-       reopen_proof = CASE WHEN excluded.ts > seat_closed.ts THEN NULL ELSE seat_closed.reopen_proof END,
-       ts = MAX(seat_closed.ts, excluded.ts)`,
-    String(sessionId), Number(now), markerId,
-  );
-  return { sessionId: String(sessionId), ended };
+  return db.transaction(() => {
+    const record = seatCloseRecord(db, sessionId);
+    if (record != null && Number(now) <= Number(record.ts)) {
+      return { sessionId: String(sessionId), ended: [], ignored: true };
+    }
+    const ended = rolesForSession(db, sessionId);
+    db.run('DELETE FROM seat_roles WHERE session_id = ?', String(sessionId));
+    // (Every right-hand side reads the row as it was before this statement.)
+    db.run(
+      `INSERT INTO seat_closed (session_id, ts, marker_id, reopened_at, reopen_proof) VALUES (?, ?, ?, NULL, NULL)
+       ON CONFLICT (session_id) DO UPDATE SET
+         marker_id = CASE WHEN excluded.ts > seat_closed.ts THEN excluded.marker_id ELSE seat_closed.marker_id END,
+         reopened_at = CASE WHEN excluded.ts > seat_closed.ts THEN NULL ELSE seat_closed.reopened_at END,
+         reopen_proof = CASE WHEN excluded.ts > seat_closed.ts THEN NULL ELSE seat_closed.reopen_proof END,
+         ts = MAX(seat_closed.ts, excluded.ts)`,
+      String(sessionId), Number(now), markerId,
+    );
+    return { sessionId: String(sessionId), ended };
+  });
 };
 
 // The raw closure row {session_id, ts, marker_id, reopened_at, reopen_proof}, or

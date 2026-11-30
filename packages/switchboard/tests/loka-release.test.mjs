@@ -264,3 +264,30 @@ test('after a reopen another session still needs --take-over', (t) => {
   assert.equal(taken.status, 0, `${taken.stdout}${taken.stderr}`);
   assert.equal(withDb((db) => roleHolder(db, 'lane-one')).session_id, OTHER);
 });
+
+test('a busy store ends --claim-role with one line, not a stack trace', () => {
+  const blocker = openStore(dbPath);
+  try {
+    blocker.run('BEGIN IMMEDIATE'); // another process holds the write lock
+    const r = send(claimArgs(), { AGENT_SWITCHBOARD_BUSY_TIMEOUT_MS: '50' });
+    assert.equal(r.status, 1, `${r.stdout}${r.stderr}`);
+    assert.match(r.stderr, /^agent-send: --claim-role: the store is busy, nothing was claimed; try again\n$/);
+  } finally {
+    try { blocker.run('ROLLBACK'); } catch { /* already ended */ }
+    blocker.close();
+  }
+});
+
+test('the marker row and the close are one transaction: a failed close leaves no marker row behind', () => {
+  // A close that fails after the marker insert (a busy store past its timeout is the
+  // real case) makes the store layer re-run the whole write; an insert that already
+  // autocommitted would then be written twice.
+  holdTwoRoles();
+  withDb((db) => db.run(
+    "CREATE TRIGGER no_close BEFORE INSERT ON seat_closed BEGIN SELECT RAISE(ABORT, 'close failed'); END",
+  ));
+  assert.throws(() => marker(), /close failed/);
+  const rows = withDb((db) => db.all("SELECT msg_id FROM mailbox_rows WHERE row_json LIKE '%LOKA-DONE%'"));
+  assert.deepEqual(rows, [], 'the marker insert was rolled back with the close');
+  assert.deepEqual(withDb((db) => rolesForSession(db, SID)).sort(), ['lane-one', 'lane-two'], 'and the roles are still held');
+});

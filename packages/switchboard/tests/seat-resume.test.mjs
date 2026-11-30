@@ -338,6 +338,43 @@ test('a marker committed between the reopen and the role insert cannot leave a c
   assert.ok(closed == null || heldBy().length === 0, 'a closed seat holds no role');
 });
 
+test('the first close of a session is one transaction: a claim committed between the role delete and the closure cannot survive it', () => {
+  hold('lead');
+  const saved = process.env.AGENT_SWITCHBOARD_BUSY_TIMEOUT_MS;
+  process.env.AGENT_SWITCHBOARD_BUSY_TIMEOUT_MS = '50';
+  const closer = openStore(dbPath);
+  const other = openStore(dbPath); // the seat's own process, claiming a role as the marker is recorded
+  let injected = null;
+  let ended;
+  try {
+    const db = {
+      ...closer,
+      run: (sql, ...p) => {
+        if (/INSERT INTO seat_closed/.test(sql) && injected === null) {
+          injected = 'ran';
+          try {
+            R.claimRole(other, { role: 'late-lane', sessionId: S });
+            injected = 'committed';
+          } catch (e) {
+            injected = `blocked: ${e.message}`;
+          }
+        }
+        return closer.run(sql, ...p);
+      },
+    };
+    ended = R.closeSeat(db, { sessionId: S, markerId: 'm-1', now: T0 });
+  } finally {
+    closer.close();
+    other.close();
+    if (saved === undefined) delete process.env.AGENT_SWITCHBOARD_BUSY_TIMEOUT_MS;
+    else process.env.AGENT_SWITCHBOARD_BUSY_TIMEOUT_MS = saved;
+  }
+  assert.deepEqual(ended.ended, ['lead']);
+  assert.match(injected, /^blocked/, 'the claim waits for the close; it cannot land in between');
+  assert.notEqual(withDb((db) => R.seatClosed(db, S)), null, 'the seat is closed');
+  assert.deepEqual(heldBy(), [], 'a closed seat holds no role');
+});
+
 test('a refused claim says a resume is not proven and cites the marker row as it is now', () => {
   finishedSeat();
   closeAt(T0 + 2 * MIN, S, 'm-2');
