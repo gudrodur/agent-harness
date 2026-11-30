@@ -89,6 +89,7 @@ import {
 import { claudeSessionsDir, procStat, switchboardDir } from '../lib/presence.mjs';
 import { kittyLs, kittyKnownDown, flattenWindows } from '../lib/kitty-ls.mjs';
 import { isOpencodeSessionId, parsePromptStream } from '../lib/opencode-server.mjs';
+import { senderSessionIdFromEnv } from '../lib/session-id.mjs';
 import { nextDelay } from '../lib/backoff.mjs';
 import { claimRole, SEAT_CLOSED, releaseRole, validateRoleName, withRolesDb } from '../lib/seat-roles.mjs';
 import { recordHandover } from '../lib/seat-handover.mjs';
@@ -848,7 +849,7 @@ const main = (argv) => {
   // ambiguous window is: it falls back to kitty-send for that window, the
   // pre-mailbox path supervisors steer tabs with. The MCP cannot type
   // into a window, so send_message keeps those as errors.
-  const senderSessionId = process.env.CLAUDE_CODE_SESSION_ID ?? null;
+  const senderSessionId = senderSessionIdFromEnv();
   // Busy follows kitty-send.sh's target_busy for the session record and the
   // title spinner (lib/typing-proof.mjs windowIsBusy), not its tab-state or
   // --idle-when screen signals: Claude Code's session record first, the title spinner only
@@ -1027,7 +1028,7 @@ const main = (argv) => {
     // --no-wait only writes a mailbox row: never type, never wait on a proof.
     if (noWait) {
       if (queueKey == null) die(`${why}; --no-wait only queues, there is no mailbox to queue in, so nothing was sent and nothing is queued`);
-      const nrow = appendMessage({ to: queueKey, from: recipientKey({ cwd: process.cwd(), sessionId: process.env.CLAUDE_CODE_SESSION_ID ?? null }), priority, text, topic, id: takeRowId() });
+      const nrow = appendMessage({ to: queueKey, from: recipientKey({ cwd: process.cwd(), sessionId: senderSessionId }), priority, text, topic, id: takeRowId() });
       verdict(
         `agent-send: queued for ${to} (${why}), delivered at its next prompt (id ${nrow.id}; exit 3: pending, do not resend; --cancel --id ${nrow.id} withdraws)\n`,
         `agent-send: ${why}; --no-wait: queued ${nrow.id} for ${queueKey} in ${mailboxPath(queueKey)}, nothing typed (exit 3: not delivered yet, do not resend; withdraw with --cancel --id ${nrow.id})\n`,
@@ -1037,7 +1038,7 @@ const main = (argv) => {
     // Park the row in the seat's own mailbox (exit 3), or say the message did not go.
     const requeueForSeat = (reason, kittyStatus = null, detail = null, proofWhy = null, when = 'at its next prompt') => {
       if (queueKey == null) return false;
-      const from = recipientKey({ cwd: process.cwd(), sessionId: process.env.CLAUDE_CODE_SESSION_ID ?? null });
+      const from = recipientKey({ cwd: process.cwd(), sessionId: senderSessionId });
       const qrow = appendMessage({ to: queueKey, from, priority, text, topic, id: takeRowId() });
       verdict(
         `agent-send: queued for ${to}${detail ? ` (${detail})` : ''}, ${whenDelivered(kittyStatus, when, proofWhy)} (id ${qrow.id}; exit 3: pending, do not resend; --cancel --id ${qrow.id} withdraws)\n`,
@@ -1151,7 +1152,7 @@ const main = (argv) => {
     }
     // A poller with no composer has nothing to type into, live or not: queue.
     if (e?.code === 'mailbox-stale' && e.mailboxOnly === true && e.key != null) {
-      const from = recipientKey({ cwd: process.cwd(), sessionId: process.env.CLAUDE_CODE_SESSION_ID ?? null });
+      const from = recipientKey({ cwd: process.cwd(), sessionId: senderSessionId });
       const qrow = appendMessage({ to: e.key, from, priority, text, topic });
       verdict(
         `agent-send: queued for ${to} (mailbox-only seat, nothing to type into), delivered at its next poll (id ${qrow.id}; exit 3: pending, do not resend; --cancel --id ${qrow.id} withdraws)\n`,
@@ -1205,7 +1206,7 @@ const main = (argv) => {
 
   dupCheck(recipient.key);
   if (recipient.queuedForRole) {
-    const qfrom = recipientKey({ cwd: process.cwd(), sessionId: process.env.CLAUDE_CODE_SESSION_ID ?? null });
+    const qfrom = recipientKey({ cwd: process.cwd(), sessionId: senderSessionId });
     const qrow = appendMessage({ to: recipient.key, from: qfrom, priority, text, topic, id: takeRowId() });
     process.stderr.write(`agent-send: queued for role ${recipient.role}; no live holder${recipient.holderSessionId ? ` (last holder ${recipient.holderSessionId} is gone)` : ''}. Row ${qrow.id} in ${mailboxPath(recipient.key)}; the next session that claims the role receives it (exit 3: not delivered yet, do not resend; withdraw with --cancel --id ${qrow.id})\n`);
     noticeUnreadRole(recipient.role, qrow.id, qfrom);
@@ -1274,7 +1275,7 @@ const main = (argv) => {
     // The server knows the session and took the prompt: it is delivered, or it
     // is there and could not be read back. Either way the mailbox stays closed.
     if (answer.ok === true && typeof answer.messageId === 'string') {
-      const from = recipientKey({ cwd: process.cwd(), sessionId: process.env.CLAUDE_CODE_SESSION_ID ?? null });
+      const from = recipientKey({ cwd: process.cwd(), sessionId: senderSessionId });
       const row = recordApiDelivery({
         to: recipient.key, from, priority, text: postText, topic, id: takeRowId(), delivery, messageId: answer.messageId,
       });
@@ -1306,7 +1307,7 @@ const main = (argv) => {
   // row is closed anyway: a resend could put the same text in the session
   // twice, which is worse than an unproven line the reader can check.
   const recordUnproven = (messageId, why) => {
-    const from = recipientKey({ cwd: process.cwd(), sessionId: process.env.CLAUDE_CODE_SESSION_ID ?? null });
+    const from = recipientKey({ cwd: process.cwd(), sessionId: senderSessionId });
     const row = recordApiDelivery({
       to: recipient.key, from, priority, text, topic, id: takeRowId(), delivery: 'steer',
       messageId: messageId ?? null, unproven: true,
@@ -1337,7 +1338,7 @@ const main = (argv) => {
   // Where the row would be typed if nobody drains it.
   const target = recipient.windowId ?? recipient.beaconWindowId ?? (/__/.test(to) || recipient.role != null ? null : to);
   if (recipient.mailboxOnly !== true) refuseEnding(target);
-  const from = recipientKey({ cwd: process.cwd(), sessionId: process.env.CLAUDE_CODE_SESSION_ID ?? null });
+  const from = recipientKey({ cwd: process.cwd(), sessionId: senderSessionId });
   const row = appendMessage({ to: recipient.key, from, priority, text, topic, id: takeRowId() });
   const mbox = mailboxPath(recipient.key);
   trace(`agent-send: queued ${row.id} for ${recipient.key} in ${mbox}; withdraw with --cancel --id ${row.id}\n`);

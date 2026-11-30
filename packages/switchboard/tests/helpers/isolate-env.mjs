@@ -21,7 +21,10 @@ const ISOLATED_PREFIXES = ['AGENT_SWITCHBOARD_', 'AGENT_MAILBOX_'];
 // failures measured 2026-10-26).
 // AGENT_SEND_NOTICE_ROLE and AGENT_SEND_VERBOSE change what agent-send writes, so an
 // ambient value must not reach a test.
-const ISOLATED_KEYS = new Set(['KITTY_WINDOW_ID', 'AGENT_SEAT_ROLE', 'AGENT_SEND_NOTICE_ROLE', 'AGENT_SEND_VERBOSE']);
+// OPENCODE_SESSION_ID too: an OpenCode seat's shell carries it, and agent-send reads it as the
+// sender when CLAUDE_CODE_SESSION_ID is unset, so a suite run from such a seat would send as
+// that seat where a test expects the anonymous sender.
+const ISOLATED_KEYS = new Set(['KITTY_WINDOW_ID', 'AGENT_SEAT_ROLE', 'AGENT_SEND_NOTICE_ROLE', 'AGENT_SEND_VERBOSE', 'OPENCODE_SESSION_ID']);
 
 export const isIsolatedKey = (key) => ISOLATED_KEYS.has(key) || ISOLATED_PREFIXES.some((p) => key.startsWith(p));
 
