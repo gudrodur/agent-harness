@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `shellWordsDetailed` gives each word a `split` flag: an expansion in it may
+  become several words (a bare `$X`, `${X}`, `$(…)` or backtick, or a quoted
+  `"$@"`, `"${a[@]}"`, `"${!a[@]}"`, `"${!p@}"`). A gate that resolves a
+  variable to judge one path can tell that the value may name several.
 - `collectFiles` reads `seats/*.md` beside `docs/*.md`: a seat's standing brief
   carries the same kind of claim as a doc (a lane's credit floor, a runner path)
   and is now swept without naming the file. A repo without `seats/` is unchanged.

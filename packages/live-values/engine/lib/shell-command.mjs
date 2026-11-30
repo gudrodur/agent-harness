@@ -441,8 +441,8 @@ export const splitSegmentsDetailed = (command) => {
 // read a word's VALUE (a commit message, a --model name) decide themselves
 // what an unexpanded `$` means. An unbalanced quote runs to the end, which is
 // the allow-biased reading: the word it swallows is never mistaken for a flag.
-// shellWordsDetailed gives each word as `{ word, bareStart, expands, pattern, operatorAt,
-// procSubAt }`.
+// shellWordsDetailed gives each word as `{ word, bareStart, expands, pattern, split,
+// operatorAt, procSubAt }`.
 // - `bareStart`: its first character was neither quoted nor escaped. Only such a
 //   word can be an operator, so `echo '> quote'` is an argument and `>"$f"` a redirect.
 // - `expands`: the shell would expand part of it: a `$` outside single quotes that
@@ -455,6 +455,12 @@ export const splitSegmentsDetailed = (command) => {
 //   `[…]`) or extglob (`@(…)`, `!(…)`, `+(…)`), also right after a whole `$$` or `$?`.
 //   The shell may pass several words, or names read from the disk, so even a gate
 //   that resolves variables itself cannot name the word's value.
+// - `split`: the value of an expansion in it may become several words: a bare `$`
+//   expansion (`$X`, `${X}`, `$(…)`, not `$'…'` or `$"…"`) or backtick, which the shell
+//   splits at IFS characters and globs, or, quoted, a list expansion (`"$@"`, `"${a[@]}"`,
+//   `"${!a[@]}"`, `"${!p@}"`). A gate that resolves a variable to judge one path can tell
+//   from it that the value it found may name several. It holds in argument position; bash
+//   does not split the value of an assignment word (`a=$X`).
 // - `operatorAt`: the offsets in `word` of each bare `<` or `>` that starts a
 //   redirection, which it does even inside a word (`echo "a">f`), so a gate can split
 //   it. One followed by `(` is a process substitution, not a redirection. A `$'…'`
@@ -887,6 +893,9 @@ const readShell = (s, comments) => {
 // What may follow a `$` for the shell to expand it, in double quotes and bare.
 const EXPANSION_START_QUOTED = /[A-Za-z0-9_{(\[@*#?$!-]/;
 const EXPANSION_START_BARE = /[A-Za-z0-9_{(\[@*#?$!'"-]/;
+// A quoted expansion that still gives one word per element: `"$@"`, `"${@:2}"`, `"${a[@]}"`,
+// `"${!a[@]}"`, `"${!p@}"` (not `"${#a[@]}"`, a count, nor `"${x@Q}"`, a transform).
+const QUOTED_LIST = /^\$(?:@|\{@|\{!?[A-Za-z_]\w*\[@\]|\{![A-Za-z_]\w*@\})/;
 export const shellWordsDetailed = (segment) => {
   const text = joinContinuations(segment);
   const words = [];
@@ -894,6 +903,7 @@ export const shellWordsDetailed = (segment) => {
   let bareStart = false;
   let expands = false;
   let pattern = false;
+  let split = false;
   let operatorAt = [];
   let procSubAt = [];
   let braces = 0; // bare `{` not yet closed in this word
@@ -910,9 +920,9 @@ export const shellWordsDetailed = (segment) => {
     if (!bare) paramNext = lastName = false;
   };
   const push = () => {
-    if (cur !== null) words.push({ word: cur, bareStart, expands: expands || pattern, pattern, operatorAt, procSubAt });
+    if (cur !== null) words.push({ word: cur, bareStart, expands: expands || pattern, pattern, split, operatorAt, procSubAt });
     cur = null;
-    expands = pattern = braceSep = bracket = paramNext = lastName = false;
+    expands = pattern = split = braceSep = bracket = paramNext = lastName = false;
     operatorAt = [];
     procSubAt = [];
     braces = 0;
@@ -942,6 +952,7 @@ export const shellWordsDetailed = (segment) => {
           continue;
         }
         if (text[j] === '`' || (text[j] === '$' && EXPANSION_START_QUOTED.test(text[j + 1] ?? ''))) expands = true;
+        if (text[j] === '$' && QUOTED_LIST.test(text.slice(j, j + 256))) split = true;
         s += text[j];
         j++;
       }
@@ -975,6 +986,8 @@ export const shellWordsDetailed = (segment) => {
     const param = paramNext;
     paramNext = c === '$' && !param && EXPANSION_START_BARE.test(text[i + 1] ?? '');
     if (c === '`' || paramNext) expands = true;
+    // Bare, an expansion's value is split at blanks (`$"…"` is a quoted string, not split).
+    if (c === '`' || (paramNext && text[i + 1] !== '"')) split = true;
     if (c === '~' && (cur === null || lastBare === '=' || lastBare === ':')) expands = true;
     if (!param && (c === '*' || c === '?')) pattern = true;
     // An extglob `@(…)`, `!(…)` or `+(…)`; `?(` and `*(` are globs already. Not `$@(` or `$!(`.

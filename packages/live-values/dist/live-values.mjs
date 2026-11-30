@@ -796,6 +796,7 @@ var readShell = (s, comments) => {
 };
 var EXPANSION_START_QUOTED = /[A-Za-z0-9_{(\[@*#?$!-]/;
 var EXPANSION_START_BARE = /[A-Za-z0-9_{(\[@*#?$!'"-]/;
+var QUOTED_LIST = /^\$(?:@|\{@|\{!?[A-Za-z_]\w*\[@\]|\{![A-Za-z_]\w*@\})/;
 var shellWordsDetailed = (segment) => {
   const text = joinContinuations(segment);
   const words = [];
@@ -803,6 +804,7 @@ var shellWordsDetailed = (segment) => {
   let bareStart = false;
   let expands = false;
   let pattern = false;
+  let split = false;
   let operatorAt = [];
   let procSubAt = [];
   let braces = 0;
@@ -822,9 +824,9 @@ var shellWordsDetailed = (segment) => {
   };
   const push = () => {
     if (cur !== null)
-      words.push({ word: cur, bareStart, expands: expands || pattern, pattern, operatorAt, procSubAt });
+      words.push({ word: cur, bareStart, expands: expands || pattern, pattern, split, operatorAt, procSubAt });
     cur = null;
-    expands = pattern = braceSep = bracket = paramNext = lastName = false;
+    expands = pattern = split = braceSep = bracket = paramNext = lastName = false;
     operatorAt = [];
     procSubAt = [];
     braces = 0;
@@ -855,6 +857,8 @@ var shellWordsDetailed = (segment) => {
         }
         if (text[j] === "`" || text[j] === "$" && EXPANSION_START_QUOTED.test(text[j + 1] ?? ""))
           expands = true;
+        if (text[j] === "$" && QUOTED_LIST.test(text.slice(j, j + 256)))
+          split = true;
         s += text[j];
         j++;
       }
@@ -885,6 +889,8 @@ var shellWordsDetailed = (segment) => {
     paramNext = c === "$" && !param && EXPANSION_START_BARE.test(text[i + 1] ?? "");
     if (c === "`" || paramNext)
       expands = true;
+    if (c === "`" || paramNext && text[i + 1] !== '"')
+      split = true;
     if (c === "~" && (cur === null || lastBare === "=" || lastBare === ":"))
       expands = true;
     if (!param && (c === "*" || c === "?"))
