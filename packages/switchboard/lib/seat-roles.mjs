@@ -76,31 +76,41 @@ export const describeReopen = (sessionId, reopened) =>
 // A closed session's claim is refused unless a resume is proven; a proven one
 // reopens the seat first, and the claim then goes through the same rules as any
 // other. The returned holder carries `reopened` (the proof) when this claim did it.
+//
+// The whole claim is ONE write transaction (BEGIN IMMEDIATE): the reopen and the
+// role row land together, so a marker recorded by another process cannot slip in
+// between and leave a closed seat holding a role. The marker's own write waits
+// for the claim, and then closes the seat and releases the role. A caller must
+// not already be inside a transaction.
 export const claimRole = (db, { role, sessionId, cwd = null, windowId = null, now = Date.now() } = {}) => {
   validateRoleName(role);
   if (sessionId == null || sessionId === '') throw new Error('claimRole needs a session id');
-  let reopened = null;
-  const closed = seatClosed(db, sessionId);
-  if (closed) {
-    const proof = resumeProof(db, { sessionId, closed, now });
-    if (proof && reopenSeat(db, { sessionId, proof, now })) {
-      reopened = { ...proof, closedAt: closed.ts };
-    } else if (!(proof && seatClosed(db, sessionId) == null)) {
-      // (A lost update that left the seat open is another resume of this session getting there first.)
-      const e = new Error(`session ${sessionId} sent its LOKA-DONE marker at ${new Date(closed.ts).toISOString()} and is finished; it cannot claim role ${role} again; no process of this session that started after the marker is live, so a resume is not proven`);
-      e.code = SEAT_CLOSED;
-      e.closed = closed;
-      throw e;
+  return db.transaction(() => {
+    let reopened = null;
+    const closed = seatClosed(db, sessionId);
+    if (closed) {
+      const proof = resumeProof(db, { sessionId, closed, now });
+      if (proof && reopenSeat(db, { sessionId, proof, now })) {
+        reopened = { ...proof, closedAt: closed.ts };
+      } else if (!(proof && seatClosed(db, sessionId) == null)) {
+        // (A lost update that left the seat open is another resume of this session getting there first.)
+        // The marker time is read from the row again: it is the row's, not the first read's.
+        const marker = seatCloseRecord(db, sessionId) ?? closed;
+        const e = new Error(`session ${sessionId} sent its LOKA-DONE marker at ${new Date(marker.ts).toISOString()} and is finished; it cannot claim role ${role} again; no process of this session that started after the marker is live, so a resume is not proven`);
+        e.code = SEAT_CLOSED;
+        e.closed = marker;
+        throw e;
+      }
     }
-  }
-  db.run(
-    `INSERT INTO seat_roles (role, session_id, cwd, window_id, claimed_at) VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT (role) DO UPDATE SET
-       session_id = excluded.session_id, cwd = excluded.cwd,
-       window_id = excluded.window_id, claimed_at = excluded.claimed_at`,
-    role, String(sessionId), cwd, windowId == null ? null : String(windowId), now,
-  );
-  return { ...roleHolder(db, role), ...(reopened ? { reopened } : {}) };
+    db.run(
+      `INSERT INTO seat_roles (role, session_id, cwd, window_id, claimed_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT (role) DO UPDATE SET
+         session_id = excluded.session_id, cwd = excluded.cwd,
+         window_id = excluded.window_id, claimed_at = excluded.claimed_at`,
+      role, String(sessionId), cwd, windowId == null ? null : String(windowId), now,
+    );
+    return { ...roleHolder(db, role), ...(reopened ? { reopened } : {}) };
+  });
 };
 
 // Give up a role. Only its holder may: returns {released: true} when this
@@ -137,22 +147,32 @@ export const roleClaimsForSession = (db, sessionId) =>
 // session is deleted, whatever location it was claimed in, and the closure is
 // recorded so claimRole refuses later. Returns what it ended.
 //
-// A marker at or before the seat's reopen (reopened_at) is the OLD marker seen
-// again (a replayed row, a close check on the marker that ended the previous
-// run): it ends nothing and leaves the row alone. Only a later marker closes a
-// reopened seat again, and it clears reopened_at. The guard runs before the
-// roles are deleted.
+// The close is monotonic in the marker's time. A marker at or before the row's
+// own marker (record.ts) is that marker, or an older one, seen again (a replayed
+// row, a close check on the marker that ended an earlier run): it ends nothing
+// and leaves the row alone, reopened or not, so it can never rewind ts and let
+// the process that sent a newer marker prove a resume against an older one. A
+// later marker closes the seat (again) and clears reopened_at, even one stamped
+// before the reopen but recorded after it: it is the row's marker that counts,
+// not the reopen. The guard runs before the roles are deleted, and the upsert
+// keeps the higher ts, so two closers that read the row before either wrote
+// cannot rewind it either.
 export const closeSeat = (db, { sessionId, markerId = null, now = Date.now() } = {}) => {
   if (sessionId == null || sessionId === '') throw new Error('closeSeat needs a session id');
   const record = seatCloseRecord(db, sessionId);
-  if (record?.reopened_at != null && Number(now) <= Number(record.reopened_at)) {
+  if (record != null && Number(now) <= Number(record.ts)) {
     return { sessionId: String(sessionId), ended: [], ignored: true };
   }
   const ended = rolesForSession(db, sessionId);
   db.run('DELETE FROM seat_roles WHERE session_id = ?', String(sessionId));
+  // (Every right-hand side reads the row as it was before this statement.)
   db.run(
     `INSERT INTO seat_closed (session_id, ts, marker_id, reopened_at, reopen_proof) VALUES (?, ?, ?, NULL, NULL)
-     ON CONFLICT (session_id) DO UPDATE SET ts = excluded.ts, marker_id = excluded.marker_id, reopened_at = NULL, reopen_proof = NULL`,
+     ON CONFLICT (session_id) DO UPDATE SET
+       marker_id = CASE WHEN excluded.ts > seat_closed.ts THEN excluded.marker_id ELSE seat_closed.marker_id END,
+       reopened_at = CASE WHEN excluded.ts > seat_closed.ts THEN NULL ELSE seat_closed.reopened_at END,
+       reopen_proof = CASE WHEN excluded.ts > seat_closed.ts THEN NULL ELSE seat_closed.reopen_proof END,
+       ts = MAX(seat_closed.ts, excluded.ts)`,
     String(sessionId), Number(now), markerId,
   );
   return { sessionId: String(sessionId), ended };

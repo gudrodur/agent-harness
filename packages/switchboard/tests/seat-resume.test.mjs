@@ -237,9 +237,115 @@ test('11. a close on the old marker does not re-close a reopened seat; the verdi
   assert.deepEqual(heldBy(), ['lead'], 'the role is still held');
   assert.equal(closedRow().reopened_at, t1);
   assert.equal(closedRow().ts, T0, 'the old marker did not move the closure');
-  // A marker at exactly the reopen instant is the old one too.
-  assert.deepEqual(closeAt(t1, S, 'm-same').ended, []);
+  // A marker AT the seat's own marker is the old one too.
+  assert.deepEqual(closeAt(T0, S, 'm-same').ended, []);
   assert.deepEqual(heldBy(), ['lead']);
+});
+
+test('a marker stamped before the reopen but later than the old marker is real: it closes the seat', () => {
+  hold('lead');
+  host(S, 100, T0 - 60 * MIN);
+  closeAt(T0, S, 'm-1');
+  const t1 = T0 + 5 * MIN;
+  resumeAndHold(200, T0 + 60 * SEC, t1);
+  // Stamped 50 ms before the reopen, committed after it.
+  const ended = closeAt(t1 - 50, S, 'm-2');
+  assert.deepEqual(ended.ended, ['lead'], 'its roles are released');
+  assert.equal(ended.ignored, undefined);
+  assert.deepEqual(heldBy(), []);
+  assert.notEqual(withDb((db) => R.seatClosed(db, S)), null, 'the seat reads as closed');
+  assert.equal(closedRow().ts, t1 - 50);
+  assert.equal(closedRow().marker_id, 'm-2');
+  assert.equal(closedRow().reopened_at, null);
+});
+
+test('a replayed old marker after a newer close does not rewind the closure', () => {
+  finishedSeat();
+  const t1 = T0 + 5 * MIN;
+  const t3 = T0 + 10 * MIN;
+  resumeAndHold(200, T0 + MIN, t1); // the resumed process, started a minute after the first marker
+  closeAt(t3, S, 'm-3'); // it finished: the newer marker closes the seat again
+  assert.equal(closedRow().ts, t3);
+  const replay = closeAt(T0, S, 'm-1'); // the first marker, seen again
+  assert.deepEqual(replay.ended, []);
+  assert.equal(replay.ignored, true);
+  const row = closedRow();
+  assert.equal(row.ts, t3, 'ts did not move back');
+  assert.equal(row.marker_id, 'm-3');
+  // The process that sent the newer marker started before it: it must not prove a resume.
+  assert.throws(() => hold('lead'), refused);
+  assert.equal(closedRow().reopened_at, null);
+});
+
+test('the upsert itself is monotonic: a lower ts never replaces a higher one', () => {
+  closeAt(T0 + 10 * MIN, S, 'm-3');
+  withDb((db) => db.run(
+    `INSERT INTO seat_closed (session_id, ts, marker_id, reopened_at, reopen_proof) VALUES (?, ?, ?, NULL, NULL)
+     ON CONFLICT (session_id) DO UPDATE SET ts = MAX(seat_closed.ts, excluded.ts)`,
+    S, T0, 'm-1',
+  ));
+  assert.equal(closedRow().ts, T0 + 10 * MIN);
+  // The same race through closeSeat: two closers read the row before either wrote.
+  const store = openStore(dbPath);
+  try {
+    const stale = { ...R.seatCloseRecord(store, S), ts: 0, reopened_at: null };
+    const original = store.get;
+    store.get = (sql, ...p) => (/FROM seat_closed WHERE session_id/.test(sql) ? stale : original(sql, ...p));
+    R.closeSeat(store, { sessionId: S, markerId: 'm-old', now: T0 });
+    store.get = original;
+  } finally {
+    store.close();
+  }
+  assert.equal(closedRow().ts, T0 + 10 * MIN, 'a closer that read a stale row cannot rewind the marker');
+  assert.equal(closedRow().marker_id, 'm-3');
+});
+
+// ---- the claim is one transaction ------------------------------------------
+
+test('a marker committed between the reopen and the role insert cannot leave a closed seat holding a role', () => {
+  finishedSeat();
+  host(S, 200, T0 + 60 * SEC);
+  const saved = process.env.AGENT_SWITCHBOARD_BUSY_TIMEOUT_MS;
+  process.env.AGENT_SWITCHBOARD_BUSY_TIMEOUT_MS = '50';
+  const claimer = openStore(dbPath);
+  const other = openStore(dbPath); // another process: the one that records the marker
+  let injected = null;
+  try {
+    const db = {
+      ...claimer,
+      run: (sql, ...p) => {
+        if (/INSERT INTO seat_roles/.test(sql) && injected === null) {
+          injected = 'ran';
+          try {
+            R.closeSeat(other, { sessionId: S, markerId: 'm-2', now: Date.now() + 1000 });
+            injected = 'committed';
+          } catch (e) {
+            injected = `blocked: ${e.message}`;
+          }
+        }
+        return claimer.run(sql, ...p);
+      },
+    };
+    R.claimRole(db, { role: 'lead', sessionId: S });
+  } finally {
+    claimer.close();
+    other.close();
+    if (saved === undefined) delete process.env.AGENT_SWITCHBOARD_BUSY_TIMEOUT_MS;
+    else process.env.AGENT_SWITCHBOARD_BUSY_TIMEOUT_MS = saved;
+  }
+  assert.match(injected, /^blocked/, 'the marker waits for the claim; it cannot land in between');
+  const closed = withDb((db) => R.seatClosed(db, S));
+  assert.ok(closed == null || heldBy().length === 0, 'a closed seat holds no role');
+});
+
+test('a refused claim says a resume is not proven and cites the marker row as it is now', () => {
+  finishedSeat();
+  closeAt(T0 + 2 * MIN, S, 'm-2');
+  let err;
+  try { hold('lead'); } catch (e) { err = e; }
+  assert.ok(refused(err));
+  assert.match(err.message, /a resume is not proven$/);
+  assert.ok(err.message.includes(new Date(T0 + 2 * MIN).toISOString()), err.message);
 });
 
 test('12. a new marker after a reopen closes the seat again, and a host between the two markers is refused', () => {
