@@ -117,12 +117,14 @@ For a standalone installation without a bootstrap, omit `--import <switchboard-e
 
 A window id dies with its window; a **seat role** names the seat itself, and `--to role:<name>` follows whichever session holds it (`agent-send.mjs --claim-role <name>`, `--release-role <name>`, `--who`). Claim, release, send, idle-seat and nudge rules: [`docs/seat-roles.md`](docs/seat-roles.md).
 
+`--to window:<id>` is the same target as the bare id, spelled the way a launch describes a tab. When that window holds no reachable consumer, the send is refused in one line that names the session's mailbox key (found from the client's process argv) or says to send by mailbox key, instead of printing a candidate listing and going nowhere.
+
 ### Sending and launching
 
 ```sh
 # Steer another agent; exit 0 means acked or proven, 3 means not delivered yet (do not resend),
 # 10 and 16 mean typed but not proven (look at the window before resending); any other code is kitty-send.sh's.
-agent-send.mjs --to <window-id|title-substring|mailbox-key|ses_id|role:name> (--text TEXT | --file PATH) [--now | --stop | --idle-when REGEX | --queue] [--deadline N] [--no-wait] [--verbose]
+agent-send.mjs --to <window-id|window:<id>|title-substring|mailbox-key|ses_id|role:name> (--text TEXT | --file PATH) [--now | --stop | --idle-when REGEX | --queue] [--deadline N] [--no-wait] [--verbose]
 agent-send.mjs --read [--as <session-id>]   # print and ack this session's inbox rows (incl. held roles' queues)
 agent-send.mjs --status --id <r>               # what became of a row: one stdout line, pending (since <ts>, <recipient>) / delivered (at <ts>, <how>) / typed, delivery unproven / withdrawn (at <ts>); follows a row the sender withdrew and replaced (re-queue, typed fallback) to its replacement. Exit 0 delivered, 3 pending (do not resend), 10 typed but unproven (a kitty-send that exited 3 or died by a signal; look at the window before resending), 13 withdrawn, 14 no such row. It takes only --id (and --verbose). A send whose ack wait ended without an ack prints `pending: row <id>; check with agent-send --status --id <id>` and keeps exit 3
 agent-send.mjs --cancel --id <r> [--to <key>] # withdraw one queued row; the id alone is enough, the row's own recipient is used, and a replaced id withdraws its live replacement (exit 13: already delivered or withdrawn, 14: no such row)

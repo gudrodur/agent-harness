@@ -141,6 +141,46 @@ const withServer = async (fn) => {
   }
 };
 
+test('a window target spelled window:<id> is the same window id', async () => {
+  writeLs([{ id: LANES[0].win, argv: miniArgv(LANES[0].brief) }]);
+  writeStore([LANES[0]]);
+  writeBeacons([{ sessionId: LANES[0].sid, windowId: LANES[0].win }]);
+  await withServer(async (stub, reg) => {
+    const r = await send(['--to', `window:${LANES[0].win}`, '--text', 'spelled the launch way'], env(reg));
+    assert.equal(r.code, 0, `${r.out}${r.err}`);
+    assert.equal(stub.state.prompts.length, 1);
+    assert.equal(stub.state.prompts[0].sessionId, LANES[0].sid);
+  });
+});
+
+test('window:<id> with no reachable consumer is refused in one line naming the mailbox key its process names', async () => {
+  const sid = 'ses_resumedNoBeacon0000007';
+  // A resumed seat whose beacon is parked with no window id: the window exists,
+  // its client argv names the session, but the store does not hold it either.
+  writeLs([{ id: 991030, argv: ['/home/x/opencode', '--session', sid] }]);
+  writeStore([]);
+  writeBeacons([]);
+  const r = await send(['--to', 'window:991030', '--text', 'must not vanish'], env(path.join(dir, 'no-registry.json')));
+  assert.notEqual(r.code, 0, `${r.out}${r.err}`);
+  const refusals = r.err.split('\n').filter((l) => l.startsWith('agent-send: '));
+  assert.equal(refusals.length, 1, `one refusal line, got:\n${r.err}`);
+  assert.match(r.err, new RegExp(`--to -work-shared-checkout__${sid}`));
+  assert.doesNotMatch(r.err, /candidates:|more: agent-send --who/);
+});
+
+test('window:<id> with no beacon and no session in its argv says to send by mailbox key', async () => {
+  writeLs([{ id: 991031, argv: ['/usr/bin/claude'] }]);
+  writeStore([]);
+  writeBeacons([]);
+  const r = await send(['--to', 'window:991031', '--text', 'must not vanish'], env(path.join(dir, 'no-registry.json')));
+  assert.notEqual(r.code, 0, `${r.out}${r.err}`);
+  const refusals = r.err.split('\n').filter((l) => l.startsWith('agent-send: '));
+  assert.equal(refusals.length, 1, `one refusal line, got:\n${r.err}`);
+  assert.match(r.err, /window 991031/);
+  assert.match(r.err, /send by mailbox key instead/);
+  assert.doesNotMatch(r.err, /candidates:|more: agent-send --who/);
+});
+
 test('a window is sent to the session its own client proves, whatever a beacon in that window says', async () => {
   writeLs(LANES.map((l) => ({ id: l.win, argv: miniArgv(l.brief) })));
   writeStore([...LANES, { sid: OTHER_SID, brief: 'Read /notes/brief-newest-lane.md and carry it out.' }]);
