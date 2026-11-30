@@ -25,6 +25,9 @@
 // - seat_claim_refusals rows are deleted 14 days after the refusal: the notice
 //   is for the seat that met it, and a session still alive after that may see
 //   it once more.
+// - seat_closed rows are deleted 14 days after the later of the marker and the
+//   reopen (a resumed seat's reopened_at), so a recently resumed seat's row
+//   outlives its old marker.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -201,6 +204,22 @@ export const busyTimeoutMs = (raw = process.env.AGENT_SWITCHBOARD_BUSY_TIMEOUT_M
   return Math.min(Number(raw.trim()), 2 ** 31 - 1);
 };
 
+// Add the [name, type] columns a table of an older store lacks. A concurrent
+// opener may add the same column first; the duplicate-column error is that
+// race, not a fault.
+const addMissingColumns = (db, table, columns) => {
+  const info = typeof db.prepare === 'function' ? db.prepare(`PRAGMA table_info(${table})`).all() : db.query(`PRAGMA table_info(${table})`).all();
+  const have = new Set(info.map((c) => c.name));
+  for (const [col, type] of columns) {
+    if (have.has(col)) continue;
+    try {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${type};`);
+    } catch (e) {
+      if (!/duplicate column/i.test(String(e?.message ?? e))) throw e;
+    }
+  }
+};
+
 export const openStore = (dbPath = defaultStorePath()) => {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const Database = sqlite.DatabaseSync ?? sqlite.Database;
@@ -223,25 +242,13 @@ export const openStore = (dbPath = defaultStorePath()) => {
     }
     db.exec(SCHEMA);
     // Columns added after a store was first created (CREATE TABLE IF NOT
-    // EXISTS leaves an old table as it was). A concurrent opener may add the
-    // same column first; the duplicate-column error is that race, not a fault.
-    const cols = new Set(
-      (typeof db.prepare === 'function' ? db.prepare('PRAGMA table_info(presence_beacons)').all() : db.query('PRAGMA table_info(presence_beacons)').all()).map(
-        (c) => c.name,
-      ),
-    );
-    for (const [col, type] of [
+    // EXISTS leaves an old table as it was).
+    addMissingColumns(db, 'presence_beacons', [
       ['pid', 'INTEGER'], ['last_work_tick', 'TEXT'], ['last_work_cwd', 'TEXT'], ['mailbox_only', 'INTEGER'],
       ['boot_id', 'TEXT'], ['host_pid', 'INTEGER'], ['host_start', 'INTEGER'], ['host_proof', 'TEXT'],
       ['writer_pid', 'INTEGER'], ['writer_start', 'INTEGER'],
-    ]) {
-      if (cols.has(col)) continue;
-      try {
-        db.exec(`ALTER TABLE presence_beacons ADD COLUMN ${col} ${type};`);
-      } catch (e) {
-        if (!/duplicate column/i.test(String(e?.message ?? e))) throw e;
-      }
-    }
+    ]);
+    addMissingColumns(db, 'seat_closed', [['reopened_at', 'INTEGER'], ['reopen_proof', 'TEXT']]);
   } catch (e) {
     try {
       db.close();
@@ -429,8 +436,10 @@ export const pruneRetention = (store, { now = Date.now() } = {}) => {
     store.run('DELETE FROM seat_nudges WHERE nudged_at < ?', now - RETENTION_MS);
     store.run('DELETE FROM seat_claim_refusals WHERE ts < ?', now - RETENTION_MS);
     // A finished session is long gone after 14 days; the closure only has to
-    // outlive the session (and any replay of its last tool calls).
-    store.run('DELETE FROM seat_closed WHERE ts < ?', now - RETENTION_MS);
+    // outlive the session (and any replay of its last tool calls). A seat
+    // resumed since keeps its row for 14 days after the reopen, so the marker
+    // that closed it still outranks a replay of itself.
+    store.run('DELETE FROM seat_closed WHERE MAX(ts, COALESCE(reopened_at, 0)) < ?', now - RETENTION_MS);
   });
   return { deleted };
 };

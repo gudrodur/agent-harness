@@ -18,8 +18,10 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { isolatedEnv } from './helpers/isolate-env.mjs';
 import { appendMessage, recipientKey } from '../lib/agent-mailbox.mjs';
-import { claimRole, roleClaimsForSession, rolesForSession, seatClosed } from '../lib/seat-roles.mjs';
+import { claimRole, closeSeat, roleClaimsForSession, roleHolder, rolesForSession, seatClosed } from '../lib/seat-roles.mjs';
+import { recordPresence } from '../lib/presence.mjs';
 import { openStore } from '../lib/store.mjs';
+import { makeFakeProc } from './helpers/fake-proc.mjs';
 
 const SEND = fileURLToPath(new URL('../bin/agent-send.mjs', import.meta.url));
 const FINISHED = fileURLToPath(new URL('../bin/seat-finished.mjs', import.meta.url));
@@ -160,4 +162,105 @@ test('a role row claimed after the marker is activity, not a claim the marker en
   const verdict = JSON.parse(finished().stdout);
   assert.equal(verdict.finished, false);
   assert.equal(verdict.reason, 'holds-role');
+});
+
+// ---- a resumed seat reopens on proof (command line) ----
+//
+// The sender is a separate process, so the beacons and the fake /proc the proof
+// reads are set up here and the sender is pointed at the same /proc. The
+// in-process cases are in tests/seat-resume.test.mjs.
+
+const MIN = 60_000;
+const fakeProc = (t) => {
+  const proc = makeFakeProc({ bootId: 'boot-1' });
+  process.env.AGENT_MAILBOX_PROC_DIR = proc.dir;
+  t.after(() => {
+    delete process.env.AGENT_MAILBOX_PROC_DIR;
+    proc.destroy();
+  });
+  return proc;
+};
+// A session's beacon: a host process started at startMs, found by `proof`.
+const beaconWithHost = (proc, sessionId, pid, startMs, proof = 'argv') => {
+  const id = proc.add(pid, { comm: 'claude', start: proc.ticksAt(startMs), argv: ['claude'] });
+  recordPresence({ sessionId, cwd: '/repo/one', mailbox: true, host: { pid: id.pid, start: id.start }, hostProof: proof });
+};
+// The seat finished a minute ago, and its old process started an hour before that.
+const finishedAt = (proc) => {
+  const closedAt = Math.floor((Date.now() - 5 * MIN) / 10) * 10;
+  withDb((db) => closeSeat(db, { sessionId: SID, markerId: 'm-1', now: closedAt }));
+  beaconWithHost(proc, SID, 100, closedAt - 60 * MIN);
+  return closedAt;
+};
+const claimArgs = (role = 'lane-one') => ['--claim-role', role, '--as', SID];
+const procEnv = (proc) => ({ AGENT_MAILBOX_PROC_DIR: proc.dir });
+
+test('a resumed session claims its role back and the sender says it reopened', (t) => {
+  const proc = fakeProc(t);
+  const closedAt = finishedAt(proc);
+  beaconWithHost(proc, SID, 200, closedAt + MIN);
+  const r = send(claimArgs(), procEnv(proc));
+  assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
+  assert.match(r.stderr, new RegExp(`agent-send: ${SID} reopened after its LOKA-DONE at ${new Date(closedAt).toISOString()} \\(resumed process pid 200\\)`));
+  assert.ok(r.stderr.indexOf('reopened') < r.stderr.indexOf('now holds role lane-one'), 'the reopen line comes first');
+  assert.deepEqual(withDb((db) => rolesForSession(db, SID)), ['lane-one']);
+});
+
+test('a host that started before the marker is refused (exit 11) and the message names the missing proof', (t) => {
+  const proc = fakeProc(t);
+  const closedAt = finishedAt(proc);
+  beaconWithHost(proc, SID, 200, closedAt - MIN);
+  const r = send(claimArgs(), procEnv(proc));
+  assert.equal(r.status, 11, `${r.stdout}${r.stderr}`);
+  assert.match(r.stderr, /LOKA-DONE/);
+  assert.match(r.stderr, /no process of this session that started after the marker is live, so a resume is not proven/);
+  assert.deepEqual(withDb((db) => rolesForSession(db, SID)), []);
+});
+
+const liveHolder = (proc, role = 'lane-one') => {
+  withDb((db) => claimRole(db, { role, sessionId: OTHER, cwd: '/repo/two' }));
+  beaconWithHost(proc, OTHER, 300, Date.now() - 30 * MIN);
+};
+
+test('--take-over does not bypass a close with no proof (exit 11, the holder keeps the role)', (t) => {
+  const proc = fakeProc(t);
+  finishedAt(proc);
+  liveHolder(proc);
+  const r = send([...claimArgs(), '--take-over'], procEnv(proc));
+  assert.equal(r.status, 11, `${r.stdout}${r.stderr}`);
+  assert.match(r.stderr, /a resume is not proven/);
+  assert.equal(withDb((db) => roleHolder(db, 'lane-one')).session_id, OTHER);
+});
+
+test('--take-over with proof reopens the seat and hands the live holder over', (t) => {
+  const proc = fakeProc(t);
+  const closedAt = finishedAt(proc);
+  beaconWithHost(proc, SID, 200, closedAt + MIN);
+  liveHolder(proc);
+  const plain = send(claimArgs(), procEnv(proc));
+  assert.equal(plain.status, 11, 'the live holder still needs --take-over');
+  assert.match(plain.stderr, /held by live window/);
+  const r = send([...claimArgs(), '--take-over'], procEnv(proc));
+  assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
+  assert.match(r.stderr, /reopened after its LOKA-DONE/);
+  assert.match(r.stderr, /took over from ses_other/);
+  assert.equal(withDb((db) => roleHolder(db, 'lane-one')).session_id, SID);
+});
+
+test('after a reopen another session still needs --take-over', (t) => {
+  const proc = fakeProc(t);
+  const closedAt = finishedAt(proc);
+  beaconWithHost(proc, SID, 200, closedAt + MIN);
+  assert.equal(send(claimArgs(), procEnv(proc)).status, 0);
+  beaconWithHost(proc, OTHER, 300, closedAt + 2 * MIN);
+  const refused = spawnSync(process.execPath, [SEND, '--claim-role', 'lane-one', '--as', OTHER], {
+    encoding: 'utf8', cwd: tmp, env: childEnv(procEnv(proc)), timeout: 30_000,
+  });
+  assert.equal(refused.status, 11, `${refused.stdout}${refused.stderr}`);
+  assert.match(refused.stderr, /held by live window/);
+  const taken = spawnSync(process.execPath, [SEND, '--claim-role', 'lane-one', '--take-over', '--as', OTHER], {
+    encoding: 'utf8', cwd: tmp, env: childEnv(procEnv(proc)), timeout: 30_000,
+  });
+  assert.equal(taken.status, 0, `${taken.stdout}${taken.stderr}`);
+  assert.equal(withDb((db) => roleHolder(db, 'lane-one')).session_id, OTHER);
 });

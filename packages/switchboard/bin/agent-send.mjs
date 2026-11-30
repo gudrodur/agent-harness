@@ -91,7 +91,7 @@ import { kittyLs, kittyKnownDown, flattenWindows } from '../lib/kitty-ls.mjs';
 import { isOpencodeSessionId, parsePromptStream } from '../lib/opencode-server.mjs';
 import { senderSessionIdFromEnv } from '../lib/session-id.mjs';
 import { nextDelay } from '../lib/backoff.mjs';
-import { claimRole, SEAT_CLOSED, releaseRole, validateRoleName, withRolesDb } from '../lib/seat-roles.mjs';
+import { claimRole, describeReopen, SEAT_CLOSED, releaseRole, validateRoleName, withRolesDb } from '../lib/seat-roles.mjs';
 import { recordHandover } from '../lib/seat-handover.mjs';
 import { defaultStorePath } from '../lib/store.mjs';
 import { typingVerdict, proofVerdict, endingVerdict, windowIsBusy as recordIsBusy, PROVEN, REFUSED, ENDING_BACKGROUND } from '../lib/typing-proof.mjs';
@@ -204,7 +204,10 @@ const usage = () => `Usage:
                 exit 11 names the holder's window (close it, or --take-over).
                 A dead or absent holder is taken without the flag. A session
                 that sent its LOKA-DONE marker has finished: its roles were
-                released then and it cannot claim one again (exit 11).
+                released then and it cannot claim one again (exit 11), unless
+                it is resumed: a live process of the same session that started
+                after the marker (found by its own hook or argv, not by a
+                later tick) reopens it, and --take-over still applies.
   --take-over   with --claim-role: take the role from a live holder and queue
                 a mailbox row to the displaced session saying so
   --release-role  give up a role this session holds, e.g. a placeholder
@@ -264,7 +267,7 @@ const usage = () => `Usage:
         with --cancel --id <id>
     2   --no-wait refused: it cannot take --deadline, --now, --stop or --idle-when
     11  --claim-role refused: the role's holder is live (nothing changed), or the
-        session sent its LOKA-DONE marker and has finished
+        session sent its LOKA-DONE marker and has finished (no resume proven)
     12  --release-role refused: another session holds the role (nothing changed)
     13  --cancel found the row already delivered or already withdrawn (nothing written);
         --status: the row was withdrawn
@@ -668,7 +671,7 @@ const main = (argv) => {
       const live = liveRoleHolder(db, claimRoleName, { sessionId });
       if (live && !takeOver) return { refused: live };
       const before = db.get('SELECT session_id FROM seat_roles WHERE role = ?', claimRoleName);
-      claimRole(db, { role: claimRoleName, sessionId, cwd: process.cwd(), windowId: wid });
+      const held = claimRole(db, { role: claimRoleName, sessionId, cwd: process.cwd(), windowId: wid });
       // A takeover leaves the evidence that lets the taker close the window it
       // displaced (claude-tab.sh --retire): the live holder, or a parked one
       // whose beacon aged out but whose window may still be open.
@@ -684,7 +687,7 @@ const main = (argv) => {
         else if (!seat) process.stderr.write(`agent-send: no handover recorded: the window of ${before.session_id} is not proven to still hold it, so it will not be retired\n`);
         else recordHandover(db, { role: claimRoleName, displacedSession: before.session_id, displacedWindow: seat.windowId, displacedPid: seat.pid, takerSession: sessionId });
       }
-      return { prev: before?.session_id ?? null, displaced: live };
+      return { prev: before?.session_id ?? null, displaced: live, reopened: held.reopened ?? null };
     });
     let outcome;
     try {
@@ -701,7 +704,7 @@ const main = (argv) => {
       const hw = h.window_id ?? h.beacon?.windowId ?? null;
       die(`role ${claimRoleName} is held by live window ${hw ?? '(unknown)'} (session ${h.session_id}); it was not taken. Close that window, or pass --take-over to take the role and notify it`, 11);
     }
-    const { prev, displaced } = outcome;
+    const { prev, displaced, reopened } = outcome;
     if (displaced) {
       const b = displaced.beacon;
       appendMessage({
@@ -712,6 +715,7 @@ const main = (argv) => {
         text: `role ${claimRoleName} was taken over by window ${wid ?? '(unknown)'} (session ${sessionId}); mail addressed to role:${claimRoleName} no longer reaches you`,
       });
     }
+    if (reopened) process.stderr.write(`agent-send: ${describeReopen(sessionId, reopened)}\n`);
     process.stderr.write(`agent-send: ${sessionId} now holds role ${claimRoleName} in ${defaultStorePath()}${prev && prev !== sessionId ? ` (took over from ${prev}${displaced ? ', who was notified' : ''})` : ''}\n`);
     warnNoLiveSeats();
     process.exit(0);

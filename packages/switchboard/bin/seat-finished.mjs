@@ -108,6 +108,10 @@ if (isMainModule(import.meta.url)) {
     try {
       const v = readRolesDb((db) => {
         const verdict = finishedVerdict(db, { sessionId: a[0], sinceMs: a[1], transcript: a[2] });
+        // A marker at or before the one the seat is closed on is the old one:
+        // closeSeat then changes nothing, so a resumed seat is not re-closed by
+        // the marker that ended its previous run (the verdict itself reads
+        // holds-role by then).
         if (verdict.finished) closeSeat(db, { sessionId: a[0], markerId: verdict.id, now: Date.parse(verdict.ts) });
         return verdict;
       }, null);

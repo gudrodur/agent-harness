@@ -39,6 +39,7 @@ import {
   allRoleHolders,
   claimRole,
   closeSeat,
+  describeReopen,
   markClaimRefusal,
   roleFromTarget,
   roleHolder,
@@ -760,7 +761,10 @@ export const liveRoleHolder = (db, role, { sessionId = null, presenceFile, inclu
 // prompt. A refusal that is not worth a word (a live holder, an invalid name,
 // an unreadable store) is still silent; SEAT_CLOSED is not, because a resumed
 // session otherwise runs with no role and leaves no trace of why. It says so
-// once, on stderr, on the first prompt (seat_claim_refusals).
+// once, on stderr, on the first prompt (seat_claim_refusals). A claim that
+// reopens a closed seat on a proven resume says so on stderr too. The caller
+// records the session's presence first, so the resumed process is already on
+// record when this judges it.
 export const claimRoleFromEnv = ({ sessionId, cwd = null, windowId = null, role = process.env.AGENT_SEAT_ROLE, presenceFile, stderr = process.stderr } = {}) => {
   if (!role || sessionId == null) return null;
   try {
@@ -769,7 +773,8 @@ export const claimRoleFromEnv = ({ sessionId, cwd = null, windowId = null, role 
       if (roleHolder(db, role)?.session_id === String(sessionId)) return null;
       if (liveRoleHolder(db, role, { sessionId, presenceFile })) return null;
       try {
-        claimRole(db, { role, sessionId, cwd, windowId });
+        const held = claimRole(db, { role, sessionId, cwd, windowId });
+        if (held.reopened) stderr.write(`[mailbox] AGENT_SEAT_ROLE ${role} claimed: ${describeReopen(sessionId, held.reopened)}\n`);
       } catch (e) {
         if (e?.code !== SEAT_CLOSED) throw e;
         if (markClaimRefusal(db, sessionId, { role, detail: e.message })) {
