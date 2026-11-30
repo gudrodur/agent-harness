@@ -100,14 +100,35 @@ export const procIdentity = (pid, { procDir = defaultProcDir() } = {}) => {
   return st && bootId ? { bootId, pid: Number(pid), start: st.start } : null;
 };
 
-// One probe per read: the boot id and every pid's stat are read once, however
-// many rows name them.
+// The kernel's USER_HZ: the start time in <pid>/stat counts these per second
+// since boot, on every Linux ABI we run on.
+export const CLOCK_TICKS_PER_S = 100;
+
+// When the machine booted, in epoch ms: `btime` (whole seconds) in <procDir>/stat.
+// null when it cannot be read.
+export const bootTimeMs = ({ procDir = defaultProcDir() } = {}) => {
+  try {
+    const btime = Number(/^btime (\d+)/m.exec(fs.readFileSync(path.join(procDir, 'stat'), 'utf8'))?.[1]);
+    return Number.isSafeInteger(btime) && btime > 0 ? btime * 1000 : null;
+  } catch {
+    return null;
+  }
+};
+
+// A process's start time in epoch ms from the boot time and the start ticks
+// (field 22 of <pid>/stat).
+export const processStartMs = (bootMs, startTicks) => bootMs + Math.round((Number(startTicks) * 1000) / CLOCK_TICKS_PER_S);
+
+// One probe per read: the boot id, the boot time and every pid's stat are read
+// once, however many rows name them.
 export const createProbe = ({ procDir = defaultProcDir() } = {}) => {
   let boot;
+  let btime;
   const stats = new Map();
   return {
     procDir,
     bootId: () => (boot === undefined ? (boot = currentBootId({ procDir })) : boot),
+    btimeMs: () => (btime === undefined ? (btime = bootTimeMs({ procDir })) : btime),
     stat: (pid) => {
       if (!stats.has(pid)) stats.set(pid, readStat(pid, procDir));
       return stats.get(pid);
@@ -172,6 +193,15 @@ export const pidAlive = (pid) => {
 };
 
 const hasHost = (b) => b.hostPid != null && b.hostStart != null && b.bootId != null;
+
+// When a beacon's host process started, in epoch ms. null unless the beacon was
+// written on THIS boot (its start ticks mean nothing against another boot's
+// clock) and the boot time can be read.
+export const hostStartMs = (b, probe = createProbe()) => {
+  if (!hasHost(b) || b.bootId !== probe.bootId()) return null;
+  const boot = probe.btimeMs();
+  return boot == null ? null : processStartMs(boot, b.hostStart);
+};
 
 // Is this recorded process still the one that was recorded? 'yes' | 'no' |
 // 'unknown' (a /proc or boot id that cannot be read is not an answer).

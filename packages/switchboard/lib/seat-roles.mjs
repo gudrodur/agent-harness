@@ -10,6 +10,7 @@
 
 import fs from 'node:fs';
 import { defaultStorePath, openStore } from './store.mjs';
+import { classifyBeacon, createProbe, hostStartMs, presenceRowToBeacon } from './presence.mjs';
 
 export const ROLE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const ROLE_PREFIX = 'role:';
@@ -28,15 +29,69 @@ export const roleFromTarget = (target) =>
 // The mailbox key mail for a role is stored under.
 export const roleMailboxKey = (role) => `${ROLE_PREFIX}${validateRoleName(role)}`;
 
+// How a host process was found, for the proofs that name the process ITSELF: the
+// hook running under it (`self`), its own argv (`argv`), or the launcher that
+// started it (`launch`). `created` (a window's creation time) names a window,
+// not a process, so it is not here.
+export const RESUME_PROOFS = new Set(['self', 'argv', 'launch']);
+
+// Is this closed session running again? A proven resume is a beacon of the SAME
+// session whose host process is verified to be the one recorded, was found by a
+// proof in RESUME_PROOFS, and started strictly after the marker (wall clock, ms:
+// the boot time plus the start ticks). A later tick is NOT proof: the process
+// that sent the marker keeps ticking. Returns what proved it, or null.
+export const resumeProof = (db, { sessionId, closed, probe = createProbe(), now = Date.now() } = {}) => {
+  if (sessionId == null || !closed) return null;
+  let best = null;
+  for (const row of db.all('SELECT * FROM presence_beacons WHERE session_id = ?', String(sessionId))) {
+    const b = presenceRowToBeacon(row);
+    if (!RESUME_PROOFS.has(b.hostProof)) continue;
+    if (!classifyBeacon(b, { now, probe }).verified) continue;
+    const startMs = hostStartMs(b, probe);
+    if (startMs == null || startMs <= Number(closed.ts)) continue;
+    if (best == null || startMs > best.startMs) best = { hostProof: b.hostProof, pid: b.hostPid, startMs, closedTs: Number(closed.ts) };
+  }
+  return best;
+};
+
+// Closed -> Reopened, as a compare-and-set on the marker the proof was judged
+// against: true only for the caller that changed the row (a newer marker, or
+// another resume that got there first, leaves it unchanged). The refusal latch
+// goes with it, so a later close says why again.
+export const reopenSeat = (db, { sessionId, proof, now = Date.now() } = {}) => {
+  if (sessionId == null || sessionId === '') throw new Error('reopenSeat needs a session id');
+  if (!proof) throw new Error('reopenSeat needs the proof of the resume');
+  const changed = Number(db.run(
+    'UPDATE seat_closed SET reopened_at = ?, reopen_proof = ? WHERE session_id = ? AND ts = ? AND reopened_at IS NULL',
+    Number(now), `${proof.hostProof}:${proof.pid}`, String(sessionId), Number(proof.closedTs),
+  ).changes ?? 0) === 1;
+  if (changed) db.run('DELETE FROM seat_claim_refusals WHERE session_id = ?', String(sessionId));
+  return changed;
+};
+
+// One phrase for the notice both claim paths print when a claim reopened a seat.
+export const describeReopen = (sessionId, reopened) =>
+  `${sessionId} reopened after its LOKA-DONE at ${new Date(reopened.closedAt).toISOString()} (resumed process pid ${reopened.pid})`;
+
+// A closed session's claim is refused unless a resume is proven; a proven one
+// reopens the seat first, and the claim then goes through the same rules as any
+// other. The returned holder carries `reopened` (the proof) when this claim did it.
 export const claimRole = (db, { role, sessionId, cwd = null, windowId = null, now = Date.now() } = {}) => {
   validateRoleName(role);
   if (sessionId == null || sessionId === '') throw new Error('claimRole needs a session id');
+  let reopened = null;
   const closed = seatClosed(db, sessionId);
   if (closed) {
-    const e = new Error(`session ${sessionId} sent its LOKA-DONE marker at ${new Date(closed.ts).toISOString()} and is finished; it cannot claim role ${role} again`);
-    e.code = SEAT_CLOSED;
-    e.closed = closed;
-    throw e;
+    const proof = resumeProof(db, { sessionId, closed, now });
+    if (proof && reopenSeat(db, { sessionId, proof, now })) {
+      reopened = { ...proof, closedAt: closed.ts };
+    } else if (!(proof && seatClosed(db, sessionId) == null)) {
+      // (A lost update that left the seat open is another resume of this session getting there first.)
+      const e = new Error(`session ${sessionId} sent its LOKA-DONE marker at ${new Date(closed.ts).toISOString()} and is finished; it cannot claim role ${role} again; no process of this session that started after the marker is live, so a resume is not proven`);
+      e.code = SEAT_CLOSED;
+      e.closed = closed;
+      throw e;
+    }
   }
   db.run(
     `INSERT INTO seat_roles (role, session_id, cwd, window_id, claimed_at) VALUES (?, ?, ?, ?, ?)
@@ -45,7 +100,7 @@ export const claimRole = (db, { role, sessionId, cwd = null, windowId = null, no
        window_id = excluded.window_id, claimed_at = excluded.claimed_at`,
     role, String(sessionId), cwd, windowId == null ? null : String(windowId), now,
   );
-  return roleHolder(db, role);
+  return { ...roleHolder(db, role), ...(reopened ? { reopened } : {}) };
 };
 
 // Give up a role. Only its holder may: returns {released: true} when this
@@ -78,23 +133,41 @@ export const roleClaimsForSession = (db, sessionId) =>
     : db.all('SELECT role, cwd, window_id, claimed_at FROM seat_roles WHERE session_id = ? ORDER BY claimed_at, role', String(sessionId));
 
 // The marker's rule, in the store: a finished session holds no role and cannot
-// take one back. Every role row for the session is deleted, whatever location
-// it was claimed in, and the closure is recorded so claimRole refuses later.
-// Returns what it ended.
+// take one back until a resume is proven (resumeProof). Every role row for the
+// session is deleted, whatever location it was claimed in, and the closure is
+// recorded so claimRole refuses later. Returns what it ended.
+//
+// A marker at or before the seat's reopen (reopened_at) is the OLD marker seen
+// again (a replayed row, a close check on the marker that ended the previous
+// run): it ends nothing and leaves the row alone. Only a later marker closes a
+// reopened seat again, and it clears reopened_at. The guard runs before the
+// roles are deleted.
 export const closeSeat = (db, { sessionId, markerId = null, now = Date.now() } = {}) => {
   if (sessionId == null || sessionId === '') throw new Error('closeSeat needs a session id');
+  const record = seatCloseRecord(db, sessionId);
+  if (record?.reopened_at != null && Number(now) <= Number(record.reopened_at)) {
+    return { sessionId: String(sessionId), ended: [], ignored: true };
+  }
   const ended = rolesForSession(db, sessionId);
   db.run('DELETE FROM seat_roles WHERE session_id = ?', String(sessionId));
   db.run(
-    'INSERT INTO seat_closed (session_id, ts, marker_id) VALUES (?, ?, ?) ON CONFLICT (session_id) DO UPDATE SET ts = excluded.ts, marker_id = excluded.marker_id',
+    `INSERT INTO seat_closed (session_id, ts, marker_id, reopened_at, reopen_proof) VALUES (?, ?, ?, NULL, NULL)
+     ON CONFLICT (session_id) DO UPDATE SET ts = excluded.ts, marker_id = excluded.marker_id, reopened_at = NULL, reopen_proof = NULL`,
     String(sessionId), Number(now), markerId,
   );
   return { sessionId: String(sessionId), ended };
 };
 
-// The closure row {session_id, ts, marker_id}, or null.
-export const seatClosed = (db, sessionId) =>
+// The raw closure row {session_id, ts, marker_id, reopened_at, reopen_proof}, or
+// null: reopened or not.
+export const seatCloseRecord = (db, sessionId) =>
   sessionId == null ? null : db.get('SELECT * FROM seat_closed WHERE session_id = ?', String(sessionId)) ?? null;
+
+// The row of a seat that is closed now, or null: none, or one a resume reopened.
+export const seatClosed = (db, sessionId) => {
+  const row = seatCloseRecord(db, sessionId);
+  return row && row.reopened_at == null ? row : null;
+};
 
 export const SEAT_CLOSED = 'SEAT_CLOSED';
 

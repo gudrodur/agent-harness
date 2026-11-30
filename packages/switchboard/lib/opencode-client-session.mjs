@@ -54,6 +54,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { isMainModule } from './cli-entry.mjs';
+import { bootTimeMs, procStat, processStartMs } from './presence.mjs';
 
 const require = createRequire(import.meta.url);
 const isBun = typeof process !== 'undefined' && !!process.versions?.bun;
@@ -143,22 +144,13 @@ export const clientsOf = (win, { procDir = '/proc' } = {}) => {
 // The argvs alone.
 export const clientArgvsOf = (win, opts) => clientsOf(win, opts).map((c) => c.argv);
 
-// When a process started, in epoch ms, from /proc: the boot time (`btime` in
-// /proc/stat) plus the start tick in /proc/<pid>/stat (field 22, clock ticks
-// since boot; USER_HZ is 100 on Linux). null when it cannot be read.
-const CLOCK_TICKS_PER_S = 100;
+// When a process started, in epoch ms, from /proc: the boot time plus the start
+// ticks in /proc/<pid>/stat (lib/presence.mjs). null when it cannot be read.
 export const startMsOf = (pid, { procDir = '/proc' } = {}) => {
   if (!Number.isInteger(pid) || pid <= 0) return null;
-  try {
-    const text = fs.readFileSync(path.join(procDir, String(pid), 'stat'), 'utf8');
-    const fields = text.slice(text.lastIndexOf(')') + 2).trim().split(' ');
-    const ticks = Number(fields[19]);
-    const btime = Number(/^btime (\d+)/m.exec(fs.readFileSync(path.join(procDir, 'stat'), 'utf8'))?.[1]);
-    if (!Number.isSafeInteger(ticks) || !Number.isSafeInteger(btime) || btime <= 0) return null;
-    return Math.round((btime + ticks / CLOCK_TICKS_PER_S) * 1000);
-  } catch {
-    return null;
-  }
+  const st = procStat(pid, { procDir });
+  const boot = bootTimeMs({ procDir });
+  return st && boot != null ? processStartMs(boot, st.start) : null;
 };
 
 const openDb = (file) => {

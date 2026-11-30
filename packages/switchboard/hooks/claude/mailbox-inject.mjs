@@ -11,7 +11,9 @@
 // broken store is visible instead of looking like an empty inbox.
 //
 // Also refreshes this session's presence entry with mailbox: true so
-// agent-send.mjs (and send_message) treat it as a consumer.
+// agent-send.mjs (and send_message) treat it as a consumer. That runs BEFORE
+// the role claim: a resumed session's claim is judged on the process its beacon
+// names, so the new process must be recorded by the first prompt it takes.
 //
 // A hook failure must never break a prompt: everything is wrapped and the
 // hook always exits 0.
@@ -69,15 +71,24 @@ try {
   // is set, which wins — see mailboxFileDir.
   const dir = mailboxFileDir();
   const opts = dir ? { dir } : {};
+  const rawWin = process.env.KITTY_WINDOW_ID;
+  const win = rawWin != null && rawWin !== '' ? Number(rawWin) : null;
+  // Presence first, in a try of its own: a resumed seat's role claim below is judged on the
+  // process this beacon names, so the beacon must already be on record for the very first
+  // prompt. This hook runs under the Claude Code process that owns the session, so it binds
+  // that process as the host; 'auto' checks the ancestor's session record names this session.
+  try {
+    recordPresence({ cwd, sessionId, mailbox: true, windowId: Number.isFinite(win) ? win : null, host: 'auto' });
+  } catch {
+    // Best-effort — presence is advisory.
+  }
   let found;
   try {
     if (dir) assertMailboxReadable(dir);
     // AGENT_SEAT_ROLE: the first prompt claims the role (see
     // claimRoleFromEnv), and every prompt drains the queue of each role held,
     // so mail sent while no seat held the role reaches the next holder.
-    const rawWin0 = process.env.KITTY_WINDOW_ID;
-    const win0 = rawWin0 != null && rawWin0 !== '' ? Number(rawWin0) : null;
-    claimRoleFromEnv({ sessionId, cwd, windowId: Number.isFinite(win0) ? win0 : null });
+    claimRoleFromEnv({ sessionId, cwd, windowId: Number.isFinite(win) ? win : null });
     found = readInbox(sessionId, opts);
   } catch (e) {
     process.stdout.write(`[mailbox] could not read inbox: ${e.message ?? e}\n`);
@@ -103,15 +114,6 @@ try {
         }),
       );
     }
-  }
-  try {
-    const rawWin = process.env.KITTY_WINDOW_ID;
-    const win = rawWin != null && rawWin !== '' ? Number(rawWin) : null;
-    // This hook runs under the Claude Code process that owns the session, so it binds that
-    // process as the host; 'auto' checks the ancestor's session record names this session.
-    recordPresence({ cwd, sessionId, mailbox: true, windowId: Number.isFinite(win) ? win : null, host: 'auto' });
-  } catch {
-    // Best-effort — presence is advisory.
   }
 } catch {
   // Never let the inbox hook disrupt the turn.
