@@ -329,6 +329,53 @@ const beaconsForWindow = (beacons, win) =>
 const beaconsForWindowId = (beacons, win) =>
   beacons.filter((b) => b.windowId != null && Number(b.windowId) === win.id);
 
+// The session an OpenCode client's argv names, when neither a beacon nor a store
+// row answers for it: `opencode --session ses_...` survives a reboot's parked
+// beacon, so it can still name the mailbox key a sender should use. It never
+// makes the window addressable by itself.
+const sessionFromWindowArgv = (win) => {
+  const procs = [
+    ...(Array.isArray(win?.foreground_processes) ? win.foreground_processes : []),
+    ...(Array.isArray(win?.foreground) ? win.foreground : []),
+  ];
+  for (const p of procs) {
+    const argv = Array.isArray(p?.cmdline)
+      ? p.cmdline
+      : typeof p?.cmdline === 'string' ? p.cmdline.trim().split(/\s+/) : [];
+    for (let i = 0; i < argv.length; i += 1) {
+      if (isOpencodeSessionId(argv[i])) return argv[i];
+      if ((argv[i] === '--session' || argv[i] === '-s') && isOpencodeSessionId(argv[i + 1])) return argv[i + 1];
+    }
+  }
+  return null;
+};
+
+// A `window:N` target names a window that exists but holds no reachable
+// consumer. Refuse it in ONE line that says where the message can go: the
+// mailbox key its process names, else the mailbox-key route. A resumed seat's
+// beacon carries no window id, so the candidate listing is no help there.
+const windowNoConsumerRefusal = (win, err) => {
+  let proven = null;
+  try {
+    proven = resolveWindowSession(win, { dbPath: defaultOpencodeDb() })?.id ?? null;
+  } catch { /* an unreadable store proves nothing, but the argv may still name the session */ }
+  const sessionId = proven ?? sessionFromWindowArgv(win);
+  const key = sessionId ? recipientKey({ cwd: win.cwd, sessionId }) : null;
+  const why = err?.code === 'mailbox-stale'
+    ? 'its presence beacon is stale (the consumer is parked or gone)'
+    : err?.code === 'opencode-session-unproven'
+      ? 'its session cannot be proven'
+      : 'it has no live presence beacon';
+  return resErr(
+    // A distinct code: this refusal is the answer for `window:N`, so agent-send
+    // prints it rather than falling through to typing into the window.
+    'window-no-consumer',
+    `window ${win.id} cannot take the message: ${why}; ${key
+      ? `send by mailbox key instead: --to ${key}`
+      : 'send by mailbox key instead (agent-send --who --json lists them)'}`,
+  );
+};
+
 // A beacon is the sender's own when the session id matches. The cwd is
 // deliberately NOT part of the comparison: after EnterWorktree the sender's
 // cwd has moved but its session id has not. A null sender session id (a
@@ -522,6 +569,12 @@ const resolveWindowRecipient = (beacons, win, sender, { presenceFile: file } = {
 export const resolveRecipient = (target, { presenceFile: file, senderSessionId = null, senderCwd = null, senderWindowId = null } = {}) => {
   const sender = senderSessionId != null || senderWindowId != null ? { sessionId: senderSessionId, cwd: senderCwd, windowId: senderWindowId } : null;
   const reach = reachableBeacons({ presenceFile: file });
+  // `window:N` is how a seat's launch is described and what a person types.
+  // Accept it as the window id, and remember it was explicit: a miss is a
+  // refusal that names the mailbox key, not a candidate listing.
+  const windowTarget = /^window:(\d+)$/i.exec(String(target));
+  const explicitWindow = windowTarget ? Number(windowTarget[1]) : null;
+  if (explicitWindow != null) target = String(explicitWindow);
   const roleName = roleFromTarget(target);
   if (roleName != null) return resolveRoleRecipient(roleName, reach);
   // A bare OpenCode session id addresses that session whether or not it has a
@@ -563,6 +616,16 @@ export const resolveRecipient = (target, { presenceFile: file, senderSessionId =
     const win = wins.find((w) => w.id === Number(target));
     // The hint names the live seats, so it needs every window, not the one read.
     if (!win) throw new Error(`no kitty window with id ${target}${seatHint(beacons, kittyWindows(), sender)}`);
+    if (explicitWindow != null) {
+      try {
+        return resolveWindowRecipient(seatedBeacons(beacons), win, sender, { presenceFile: file });
+      } catch (err) {
+        // An ambiguous window already lists its keys; the no-consumer cases
+        // become one line naming where the message can go.
+        if (err?.code === 'mailbox-ambiguous' || err?.code === 'mailbox-self') throw err;
+        throw windowNoConsumerRefusal(win, err);
+      }
+    }
     return resolveWindowRecipient(seatedBeacons(beacons), win, sender, { presenceFile: file });
   }
 

@@ -122,7 +122,7 @@ const warnNoLiveSeats = (seats = listSeats()) => {
   process.stderr.write(`agent-send: no live seats in ${presenceSource()}; that answers for this store only, and AGENT_SWITCHBOARD_DB selects another\n`);
 };
 const usage = () => `Usage:
-  agent-send.mjs --to <window-id|title-substring|mailbox-key|ses_id> (--text LINE | --file PATH)
+  agent-send.mjs --to <window-id|window:<id>|title-substring|mailbox-key|ses_id> (--text LINE | --file PATH)
                  [--now | --stop | --idle-when REGEX | --queue] [--deadline N] [--no-wait] [--verbose] [--topic SLUG [--topic-window MIN] [--force-topic]]
   agent-send.mjs --read [--as <session-id>]
   agent-send.mjs --cancel --id <row-id> [--to <mailbox-key>]
@@ -193,6 +193,10 @@ const usage = () => `Usage:
   --to role:<name>  address a seat role instead of a window: it follows the
                 session holding the role, and with no live holder the message
                 is queued for the next holder (exit 3)
+  --to window:<id>  the same as the bare window id, spelled the way a launch
+                describes it. A window with no reachable consumer is refused
+                in one line naming its session's mailbox key (or the --who
+                route to one), never a candidate listing.
   --claim-role  make the current session the holder of a role; name is
                 [a-z0-9][a-z0-9-]{0,63}, by convention <repo>-<purpose> with
                 purpose naming the job (lead, ship, history-scrub); a seat may
