@@ -261,23 +261,34 @@ export const openStore = (dbPath = defaultStorePath()) => {
   const run = (sql, ...params) => prepare(sql).run(...params);
   const get = (sql, ...params) => prepare(sql).get(...params);
   const all = (sql, ...params) => prepare(sql).all(...params);
+  // A transaction inside a transaction joins the outer one: it has no BEGIN, COMMIT or
+  // ROLLBACK of its own, and an error from it unwinds through the outer one, which rolls
+  // everything back. That lets a helper that is atomic by itself (claimRole, closeSeat)
+  // be one step of a larger atomic write.
+  let depth = 0;
   const transaction = (fn) => {
-    // bun:sqlite: .immediate() so the write lock is taken at BEGIN like the
-    // node path below; a DEFERRED read-then-write fails SQLITE_BUSY_SNAPSHOT
-    // when another connection commits in between.
-    if (typeof db.transaction === 'function') return db.transaction(fn).immediate();
-    db.exec('BEGIN IMMEDIATE;');
+    if (depth > 0) return fn();
+    depth += 1;
     try {
-      const out = fn();
-      db.exec('COMMIT;');
-      return out;
-    } catch (e) {
+      // bun:sqlite: .immediate() so the write lock is taken at BEGIN like the
+      // node path below; a DEFERRED read-then-write fails SQLITE_BUSY_SNAPSHOT
+      // when another connection commits in between.
+      if (typeof db.transaction === 'function') return db.transaction(fn).immediate();
+      db.exec('BEGIN IMMEDIATE;');
       try {
-        db.exec('ROLLBACK;');
-      } catch {
-        // Rollback of a failed begin is best-effort.
+        const out = fn();
+        db.exec('COMMIT;');
+        return out;
+      } catch (e) {
+        try {
+          db.exec('ROLLBACK;');
+        } catch {
+          // Rollback of a failed begin is best-effort.
+        }
+        throw e;
       }
-      throw e;
+    } finally {
+      depth -= 1;
     }
   };
   const close = () => db.close();

@@ -2588,6 +2588,23 @@ test('--take-over of a live holder records a handover row naming window and pid'
   assert.equal(rows[0].retired_at, null);
 });
 
+test('a takeover whose handover row cannot be written claims nothing: the claim and the row are one transaction', async () => {
+  // A store that fails the handover write (a busy store past its timeout is the real
+  // case) must not leave the role taken: the retry would find the taker already
+  // holding it, write no row, and --retire could never close the displaced window.
+  sessionRecord('old-seat');
+  const fx = await handoverFixture('atomic');
+  await seatHolder(fx);
+  await withHandoverStore(fx.db, (s) => s.run(
+    "CREATE TRIGGER no_handover BEFORE INSERT ON seat_handovers BEGIN SELECT RAISE(ABORT, 'handover write failed'); END",
+  ));
+  const r = await takeOverAs(fx.db, ['--take-over']);
+  assert.notEqual(r.code, 0, 'the failed write ends the command');
+  const holder = await withHandoverStore(fx.db, (s) => s.get("SELECT session_id FROM seat_roles WHERE role = 'lead'"));
+  assert.equal(holder.session_id, 'old-seat', 'the claim was rolled back with the handover row');
+  assert.equal((await handovers(fx.db)).length, 0);
+});
+
 test('--take-over of a parked (idle) holder records a handover row too', async () => {
   sessionRecord('old-seat');
   const fx = await handoverFixture('idle');

@@ -277,3 +277,17 @@ test('a busy store ends --claim-role with one line, not a stack trace', () => {
     blocker.close();
   }
 });
+
+test('the marker row and the close are one transaction: a failed close leaves no marker row behind', () => {
+  // A close that fails after the marker insert (a busy store past its timeout is the
+  // real case) makes the store layer re-run the whole write; an insert that already
+  // autocommitted would then be written twice.
+  holdTwoRoles();
+  withDb((db) => db.run(
+    "CREATE TRIGGER no_close BEFORE INSERT ON seat_closed BEGIN SELECT RAISE(ABORT, 'close failed'); END",
+  ));
+  assert.throws(() => marker(), /close failed/);
+  const rows = withDb((db) => db.all("SELECT msg_id FROM mailbox_rows WHERE row_json LIKE '%LOKA-DONE%'"));
+  assert.deepEqual(rows, [], 'the marker insert was rolled back with the close');
+  assert.deepEqual(withDb((db) => rolesForSession(db, SID)).sort(), ['lane-one', 'lane-two'], 'and the roles are still held');
+});

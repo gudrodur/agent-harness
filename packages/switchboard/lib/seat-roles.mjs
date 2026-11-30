@@ -161,8 +161,9 @@ export const roleClaimsForSession = (db, sessionId) =>
 // Like claimRole, the whole close is ONE write transaction (BEGIN IMMEDIATE): the
 // role delete and the closure land together, so a claim from the same session
 // that another process commits between them (the first close of a session has no
-// row to refuse it yet) waits for the close and is then judged against it. A
-// caller must not already be inside a transaction.
+// row to refuse it yet) waits for the close and is then judged against it. Inside a
+// caller's transaction it joins that one (lib/store.mjs transaction), so a marker row
+// and its close can commit together.
 export const closeSeat = (db, { sessionId, markerId = null, now = Date.now() } = {}) => {
   if (sessionId == null || sessionId === '') throw new Error('closeSeat needs a session id');
   return db.transaction(() => {

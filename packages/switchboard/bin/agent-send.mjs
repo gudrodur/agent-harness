@@ -668,26 +668,35 @@ const main = (argv) => {
     if (sessionId == null) die('--claim-role needs --as <session-id> outside a host-agent session');
     const wid = senderWindowId();
     const runClaim = () => withRolesDb((db) => {
+      // Everything that reads presence or kitty is gathered before the write lock is
+      // taken (those reads open the store themselves and would wait on it).
       const live = liveRoleHolder(db, claimRoleName, { sessionId });
       if (live && !takeOver) return { refused: live };
-      const before = db.get('SELECT session_id FROM seat_roles WHERE role = ?', claimRoleName);
-      const held = claimRole(db, { role: claimRoleName, sessionId, cwd: process.cwd(), windowId: wid });
+      const seen = db.get('SELECT session_id FROM seat_roles WHERE role = ?', claimRoleName);
       // A takeover leaves the evidence that lets the taker close the window it
       // displaced (claude-tab.sh --retire): the live holder, or a parked one
       // whose beacon aged out but whose window may still be open.
-      if (takeOver && before && before.session_id !== sessionId) {
-        const seat = displacedSeat(before.session_id, live?.beacon ?? null);
-        // A stale beacon can carry the taker's own window and pid (a shared
-        // cwd where the new process's first tick still resolved the previous
-        // session, or a window map that outlived it). Such a row would name the
-        // live taker and let it "retire" its own window; the displaced window
-        // must be one this seat does not hold.
-        const ownWindow = seat != null && wid != null && seat.windowId === Number(wid);
-        if (ownWindow) process.stderr.write(`agent-send: no handover recorded: the beacon of ${before.session_id} names this seat's window ${wid}, not the displaced one\n`);
-        else if (!seat) process.stderr.write(`agent-send: no handover recorded: the window of ${before.session_id} is not proven to still hold it, so it will not be retired\n`);
-        else recordHandover(db, { role: claimRoleName, displacedSession: before.session_id, displacedWindow: seat.windowId, displacedPid: seat.pid, takerSession: sessionId });
-      }
-      return { prev: before?.session_id ?? null, displaced: live, reopened: held.reopened ?? null };
+      const seat = takeOver && seen && seen.session_id !== sessionId ? displacedSeat(seen.session_id, live?.beacon ?? null) : null;
+      // The claim and the handover row it leaves are one write: a store that fails the
+      // second takes the claim back with it, so a retry starts from the same state.
+      return db.transaction(() => {
+        const before = db.get('SELECT session_id FROM seat_roles WHERE role = ?', claimRoleName);
+        const held = claimRole(db, { role: claimRoleName, sessionId, cwd: process.cwd(), windowId: wid });
+        if (takeOver && before && before.session_id !== sessionId) {
+          // The evidence names the holder seen above; another session may hold the role by now.
+          const proven = seat != null && before.session_id === seen?.session_id;
+          // A stale beacon can carry the taker's own window and pid (a shared
+          // cwd where the new process's first tick still resolved the previous
+          // session, or a window map that outlived it). Such a row would name the
+          // live taker and let it "retire" its own window; the displaced window
+          // must be one this seat does not hold.
+          const ownWindow = proven && wid != null && seat.windowId === Number(wid);
+          if (ownWindow) process.stderr.write(`agent-send: no handover recorded: the beacon of ${before.session_id} names this seat's window ${wid}, not the displaced one\n`);
+          else if (!proven) process.stderr.write(`agent-send: no handover recorded: the window of ${before.session_id} is not proven to still hold it, so it will not be retired\n`);
+          else recordHandover(db, { role: claimRoleName, displacedSession: before.session_id, displacedWindow: seat.windowId, displacedPid: seat.pid, takerSession: sessionId });
+        }
+        return { prev: before?.session_id ?? null, displaced: live, reopened: held.reopened ?? null };
+      });
     });
     let outcome;
     try {
@@ -697,8 +706,9 @@ const main = (argv) => {
       // released its roles and it cannot take one back (lib/seat-roles.mjs
       // closeSeat). Refuse like any other claim the store would not make.
       if (e?.code === SEAT_CLOSED) die(`--claim-role refused: ${e.message}`, 11);
-      // The claim is one write transaction, so a store another process holds past the
-      // busy timeout fails it whole: nothing was claimed, and trying again is safe.
+      // The claim (with its handover row) is one write transaction, so a store another
+      // process holds past the busy timeout fails it whole: nothing was claimed, and trying
+      // again is safe.
       if (isStoreBusy(e)) die('--claim-role: the store is busy, nothing was claimed; try again');
       throw e;
     }

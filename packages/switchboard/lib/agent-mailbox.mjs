@@ -1085,13 +1085,15 @@ export const appendMessage = ({ to, from, priority, text, topic, via, id, replac
     return row;
   }
   if (useMailboxDb(dir)) {
-    withMailboxDb((store) => {
+    // One transaction: a busy close makes withRetriedStore run the callback again, and an
+    // insert that had already committed would be written a second time.
+    withMailboxDb((store) => store.transaction(() => {
       store.run(
         'INSERT INTO mailbox_rows (recipient_key, kind, msg_id, ts, row_json) VALUES (?, ?, ?, ?, ?)',
         to, 'message', row.id, row.ts, JSON.stringify(row),
       );
       closeSeatOnMarker(store, row);
-    });
+    }));
     return row;
   }
   fs.mkdirSync(resolveMailboxDir(dir), { recursive: true });
