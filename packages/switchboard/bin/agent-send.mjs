@@ -55,8 +55,12 @@
 // notice that mail for <name> has no reader (never for the notice role itself).
 //
 // --require-holder (with --to role:<name>) turns that case into a refusal: no live holder means exit 24,
-// nothing queued and no notice raised, so a caller that must reach a reader (an alert) hears that nobody
-// is there instead of reading exit 3 as "on its way". A live holder is sent to exactly as without the flag.
+// with no row, notice or typed text written (the stale-mailbox prune before it still runs), so a caller that
+// must reach a reader (an alert) hears that nobody is there instead of reading exit 3 as "on its way".
+// A live holder is sent to exactly as without the flag. 24 is sure; the absence of 24 is not a promise of a
+// live reader: a seat that died inside the 20-minute fresh window still reads as live, and a roles
+// database that is locked or unreadable reads as "no holder", so it gives a false 24, which costs a
+// duplicate (the caller takes its next route), never a lost message.
 //
 // Tests only: AGENT_SEND_KITTY_SEND replaces the kitty-send.sh path
 // (a stub records its argv), and the AGENT_MAILBOX_* seams of
@@ -165,7 +169,7 @@ const usage = () => `Usage:
                 use plain --queue when the seat may be idle. Without a mailbox
                 consumer there is no row to leave: nothing is typed and it exits 1
   --require-holder  with --to role:<name>: when no live session holds the role, exit 24 and
-                write nothing (no row for the role, no notice), instead of queueing it for the
+                write no row, notice or typed text, instead of queueing it for the
                 next claimant (exit 3). A live holder is sent to as without the flag. Any other
                 target, and the modes that read or move rows, exit 2
   --verbose     print every step on stderr (also AGENT_SEND_VERBOSE=1); the
@@ -297,9 +301,12 @@ const usage = () => `Usage:
         the conversation (/exit, /quit, /clear, /new, /reset, bare exit or
         quit) for a seat that is idle only because background work runs, in
         every mode. Send it once that work has finished
-    24  --require-holder: no live session holds the role; nothing was sent, nothing is queued
-        and no notice was raised (not delivered: unlike 3, nobody will read it until a
-        session claims the role)
+    24  --require-holder: no live session holds the role; no row, notice or typed text was
+        written (not delivered: unlike 3, nobody will read it until a session claims the
+        role). 24 is sure, but a send that does not exit 24 is no promise of a live reader:
+        a seat that died inside the 20-minute fresh window still reads as live. A roles
+        database that is locked or unreadable reads as "no holder" and gives a false 24:
+        a duplicate at worst, never a loss
     any other code is unexpected: treat the message as not delivered, and look
     at the tab before resending
 `;

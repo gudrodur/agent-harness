@@ -3555,13 +3555,27 @@ test('--require-holder: a role with no live holder exits 24 and writes no row, n
   assert.equal(rowsFor(fx.db, 'role:require-watch').length, 0, 'no notice row either');
 });
 
-test('--require-holder: a role whose holder is gone (claim released) also exits 24 with no row', async () => {
-  const fx = await handoverFixture('require-gone');
+test('--require-holder: a role whose holder beacon is stale also exits 24 with no row', async () => {
+  const fx = await handoverFixture('require-stale');
   await seatHolder(fx, { minutesAgo: 60 * 24 * 30, windowId: 991002, mailbox: true });
   const { code, stderr } = await roleSend(fx, 'lead', ['--require-holder']);
   assert.equal(code, 24, stderr);
   assert.equal(rowsFor(fx.db, 'role:lead').length, 0);
   assert.equal(rowsFor(fx.db, holderKey).length, 0);
+});
+
+test('--require-holder: a role whose claim was released (beacon still fresh) exits 24 with no row', async () => {
+  const fx = await handoverFixture('require-released');
+  await seatHolder(fx, { minutesAgo: 0, windowId: 991002, mailbox: true });
+  const before = await roleSend(fx, 'lead', []);
+  assert.equal(before.code, 3, 'control: the fresh holder is live, so the plain send queues for it');
+  await withHandoverStore(fx.db, (st) => st.run("DELETE FROM seat_roles WHERE role = 'lead'"));
+  const rowsBefore = rowsFor(fx.db, holderKey).length;
+  const { code, stderr } = await roleSend(fx, 'lead', ['--require-holder']);
+  assert.equal(code, 24, stderr);
+  assert.match(stderr, /no live holder for role lead/);
+  assert.equal(rowsFor(fx.db, 'role:lead').length, 0, 'no row for the role');
+  assert.equal(rowsFor(fx.db, holderKey).length, rowsBefore, 'the fresh seat that used to hold it got nothing');
 });
 
 test('--require-holder with a live holder behaves exactly as without it', async () => {
@@ -3590,6 +3604,19 @@ test('--require-holder names its limits: a window target, and the modes that rea
   const win = await runSend(['--to', '991001', '--text', 'x', '--require-holder'], handoverEnv(fx.db, { CLAUDE_CODE_SESSION_ID: 's2' }));
   assert.equal(win.code, 2, win.stderr);
   assert.match(win.stderr, /--require-holder only applies to --to role:<name>/);
-  const read = await runSend(['--read', '--as', 's2', '--require-holder'], handoverEnv(fx.db));
-  assert.equal(read.code, 2, read.stderr);
+  const modes = {
+    '--read': ['--read', '--as', 's2'],
+    '--status': ['--status', '--id', 'abc'],
+    '--cancel': ['--cancel', '--id', 'abc'],
+    '--who': ['--who'],
+    '--claim-role': ['--claim-role', 'require-mode-role'],
+    '--release-role': ['--release-role', 'require-mode-role'],
+  };
+  for (const [name, args] of Object.entries(modes)) {
+    const r = await runSend([...args, '--require-holder'], handoverEnv(fx.db, { CLAUDE_CODE_SESSION_ID: 's2' }));
+    assert.equal(r.code, 2, `${name}: ${r.stderr}`);
+    assert.match(r.stderr, /--require-holder only applies to --to role:<name>/, name);
+  }
+  assert.equal((await handovers(fx.db)).length, 0, 'a refused claim changed nothing');
+  assert.equal(await withHandoverStore(fx.db, (st) => st.all("SELECT 1 FROM seat_roles WHERE role = 'require-mode-role'").length), 0, 'no role was claimed');
 });
