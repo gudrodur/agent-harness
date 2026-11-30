@@ -7,6 +7,7 @@ All notable changes to the agent-harness workspace are documented here. The form
 ### Added
 
 - `packages/switchboard`:
+  - `agent-send --require-holder` (with `--to role:<name>`): a role with no live holder exits 24 and writes no row, notice or typed text, instead of queueing for the next claimant and exiting 3, the same code as a send to a live but busy seat. A live holder is sent to as before; the flag with any other target exits 2 (`docs/exit-codes.md`).
   - Resource leases: added resource lease manager (`lib/resource-leases.mjs`) and suite (`tests/resource-leases.test.mjs`) supporting exclusive resource reservation across local agent sessions.
   - Seat lifecycle: added `--retire` and `--reseat` commands, seat handover tracking (`lib/seat-handover.mjs`), and `bin/seat-finished.mjs`.
   - Delivery and typing proofs: added `lib/typing-proof.mjs` verifying composer state and typing proofs before delivery.

@@ -54,6 +54,14 @@
 // when AGENT_SEND_NOTICE_ROLE names a role, also leaves that role a short
 // notice that mail for <name> has no reader (never for the notice role itself).
 //
+// --require-holder (with --to role:<name>) turns that case into a refusal: no live holder means exit 24,
+// with no row, notice or typed text written (the stale-mailbox prune before it still runs), so a caller that
+// must reach a reader (an alert) hears that nobody is there instead of reading exit 3 as "on its way".
+// A live holder is sent to exactly as without the flag. 24 is sure; the absence of 24 is not a promise of a
+// live reader: a seat that died inside the 20-minute fresh window still reads as live, and a roles
+// database that is locked or unreadable reads as "no holder", so it gives a false 24, which costs a
+// duplicate (the caller takes its next route), never a lost message.
+//
 // Tests only: AGENT_SEND_KITTY_SEND replaces the kitty-send.sh path
 // (a stub records its argv), and the AGENT_MAILBOX_* seams of
 // lib/agent-mailbox.mjs apply.
@@ -123,7 +131,7 @@ const warnNoLiveSeats = (seats = listSeats()) => {
 };
 const usage = () => `Usage:
   agent-send.mjs --to <window-id|window:<id>|title-substring|mailbox-key|ses_id> (--text LINE | --file PATH)
-                 [--now | --stop | --idle-when REGEX | --queue] [--deadline N] [--no-wait] [--verbose] [--topic SLUG [--topic-window MIN] [--force-topic]]
+                 [--now | --stop | --idle-when REGEX | --queue] [--deadline N] [--no-wait] [--require-holder] [--verbose] [--topic SLUG [--topic-window MIN] [--force-topic]]
   agent-send.mjs --read [--as <session-id>]
   agent-send.mjs --cancel --id <row-id> [--to <mailbox-key>]
   agent-send.mjs --status --id <row-id>
@@ -160,6 +168,10 @@ const usage = () => `Usage:
                 idle seat that makes none gets it only when it next prompts, so
                 use plain --queue when the seat may be idle. Without a mailbox
                 consumer there is no row to leave: nothing is typed and it exits 1
+  --require-holder  with --to role:<name>: when no live session holds the role, exit 24 and
+                write no row, notice or typed text, instead of queueing it for the
+                next claimant (exit 3). A live holder is sent to as without the flag. Any other
+                target, and the modes that read or move rows, exit 2
   --verbose     print every step on stderr (also AGENT_SEND_VERBOSE=1); the
                 default is one line, the final verdict
   --deadline N  seconds to wait for the ack row (default 120; a busy recipient
@@ -289,6 +301,12 @@ const usage = () => `Usage:
         the conversation (/exit, /quit, /clear, /new, /reset, bare exit or
         quit) for a seat that is idle only because background work runs, in
         every mode. Send it once that work has finished
+    24  --require-holder: no live session holds the role; no row, notice or typed text was
+        written (not delivered: unlike 3, nobody will read it until a session claims the
+        role). 24 is sure, but a send that does not exit 24 is no promise of a live reader:
+        a seat that died inside the 20-minute fresh window still reads as live. A roles
+        database that is locked or unreadable reads as "no holder" and gives a false 24:
+        a duplicate at worst, never a loss
     any other code is unexpected: treat the message as not delivered, and look
     at the tab before resending
 `;
@@ -562,6 +580,7 @@ const main = (argv) => {
   let who = false;
   let json = false;
   let noWait = false;
+  let requireHolder = false;
   const rest = [...argv];
   while (rest.length > 0) {
     const a = rest.shift();
@@ -581,6 +600,7 @@ const main = (argv) => {
     }
     else if (a === '--deadline') deadline = need('--deadline');
     else if (a === '--no-wait') noWait = true;
+    else if (a === '--require-holder') requireHolder = true;
     else if (a === '--verbose') verbose = true;
     else if (a === '--topic-window') {
       topicWindowSet = true;
@@ -606,6 +626,10 @@ const main = (argv) => {
       process.stdout.write(usage());
       return exitAfterStdout(0);
     } else die(`unknown argument: ${a} (try --help)`);
+  }
+  // A flag that silently did nothing would let a caller believe it was checked: refuse it where it cannot apply.
+  if (requireHolder && (statusQuery || read || cancel || who || claimRoleName != null || releaseRoleName != null || !String(to ?? '').startsWith('role:'))) {
+    die('--require-holder only applies to --to role:<name> sends: it asks whether the role has a live holder', 2);
   }
   if (statusQuery) {
     if (rowId == null) die('--status needs --id <row-id>');
@@ -1225,6 +1249,12 @@ const main = (argv) => {
     }
   };
 
+  // Nobody holds the role and the caller said it needs a reader: refuse before anything is written.
+  // Before dupCheck and the notice too, so exit 24 leaves the store exactly as it was.
+  if (requireHolder && recipient.queuedForRole) {
+    process.stderr.write(`agent-send: no live holder for role ${recipient.role}${recipient.holderSessionId ? ` (last holder ${recipient.holderSessionId} is gone)` : ''}; nothing was sent and nothing is queued (exit 24: not delivered, --require-holder)\n`);
+    process.exit(24);
+  }
   dupCheck(recipient.key);
   if (recipient.queuedForRole) {
     const qfrom = recipientKey({ cwd: process.cwd(), sessionId: senderSessionId });
