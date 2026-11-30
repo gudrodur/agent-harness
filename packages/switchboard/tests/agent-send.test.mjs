@@ -3528,3 +3528,68 @@ test('a role holder whose OpenCode window is unproven (kitty-send exit 19): the 
     if (saved === undefined) delete process.env.AGENT_SWITCHBOARD_DB; else process.env.AGENT_SWITCHBOARD_DB = saved;
   }
 });
+
+// --require-holder: a send to a role nobody holds is queued for the next claimant and exits 3, the
+// same code as a send to a live seat that is merely busy, so a caller cannot tell "on its way" from
+// "no reader". With the flag an empty role exits 24 and writes nothing, not even the notice row.
+const rowsFor = (db, key) => {
+  const saved = process.env.AGENT_SWITCHBOARD_DB;
+  process.env.AGENT_SWITCHBOARD_DB = db;
+  try { return readUnacked(key); } finally {
+    if (saved === undefined) delete process.env.AGENT_SWITCHBOARD_DB; else process.env.AGENT_SWITCHBOARD_DB = saved;
+  }
+};
+const holderKey = recipientKey({ cwd: '/repo/b', sessionId: 'old-seat' });
+const roleSend = (fx, role, extraArgs, extraEnv = {}) =>
+  runSend(['--to', `role:${role}`, '--text', 'a bark', '--no-wait', ...extraArgs], handoverEnv(fx.db, {
+    CLAUDE_CODE_SESSION_ID: 's2', AGENT_SEND_VERBOSE: '', ...extraEnv,
+  }));
+
+test('--require-holder: a role with no live holder exits 24 and writes no row, not even the notice', async () => {
+  const fx = await handoverFixture('require-none');
+  const { code, stderr } = await roleSend(fx, 'require-empty', ['--require-holder'], { AGENT_SEND_NOTICE_ROLE: 'require-watch' });
+  assert.equal(code, 24, stderr);
+  assert.match(stderr, /no live holder for role require-empty/);
+  assert.match(stderr, /nothing was sent and nothing is queued/);
+  assert.equal(rowsFor(fx.db, 'role:require-empty').length, 0, 'no row for the role');
+  assert.equal(rowsFor(fx.db, 'role:require-watch').length, 0, 'no notice row either');
+});
+
+test('--require-holder: a role whose holder is gone (claim released) also exits 24 with no row', async () => {
+  const fx = await handoverFixture('require-gone');
+  await seatHolder(fx, { minutesAgo: 60 * 24 * 30, windowId: 991002, mailbox: true });
+  const { code, stderr } = await roleSend(fx, 'lead', ['--require-holder']);
+  assert.equal(code, 24, stderr);
+  assert.equal(rowsFor(fx.db, 'role:lead').length, 0);
+  assert.equal(rowsFor(fx.db, holderKey).length, 0);
+});
+
+test('--require-holder with a live holder behaves exactly as without it', async () => {
+  const fx = await handoverFixture('require-live');
+  await seatHolder(fx, { minutesAgo: 0, windowId: 991002, mailbox: true });
+  const plain = await roleSend(fx, 'lead', []);
+  assert.equal(plain.code, 3, plain.stderr);
+  assert.equal(rowsFor(fx.db, holderKey).length, 1, 'the plain send queued one row for the holder');
+  const flagged = await roleSend(fx, 'lead', ['--require-holder']);
+  assert.equal(flagged.code, plain.code, flagged.stderr);
+  assert.equal(rowsFor(fx.db, holderKey).length, 2, 'the flagged send queued one row for the holder too');
+  const norm = (s) => s.replace(/\b[0-9a-f]{8,}\b|id \S+|--id \S+/g, 'ID');
+  assert.equal(norm(flagged.stderr), norm(plain.stderr));
+});
+
+test('no holder without --require-holder is unchanged: exit 3 and one row for the role', async () => {
+  const fx = await handoverFixture('require-off');
+  const { code, stderr } = await roleSend(fx, 'require-empty', []);
+  assert.equal(code, 3, stderr);
+  assert.match(stderr, /queued for role require-empty; no live holder/);
+  assert.equal(rowsFor(fx.db, 'role:require-empty').length, 1);
+});
+
+test('--require-holder names its limits: a window target, and the modes that read or move rows, exit 2', async () => {
+  const fx = await handoverFixture('require-misuse');
+  const win = await runSend(['--to', '991001', '--text', 'x', '--require-holder'], handoverEnv(fx.db, { CLAUDE_CODE_SESSION_ID: 's2' }));
+  assert.equal(win.code, 2, win.stderr);
+  assert.match(win.stderr, /--require-holder only applies to --to role:<name>/);
+  const read = await runSend(['--read', '--as', 's2', '--require-holder'], handoverEnv(fx.db));
+  assert.equal(read.code, 2, read.stderr);
+});
