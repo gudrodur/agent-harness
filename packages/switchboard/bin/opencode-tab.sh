@@ -285,6 +285,26 @@ close_it() {
   claim_cli --release-owner "kitty:$WID" >/dev/null 2>&1 || true
 }
 
+# A session this launcher started and is now refusing must not outlive its
+# window. On a shared server (`--server`) closing the tab leaves the run going
+# headless with the brief still its first message: on 2026-12-05 such a seat
+# claimed the `infra` role, refused the real seat's claim, and worked unseen.
+# So tell the server that owns the session to stop it, and drop its
+# beacon, before the window goes. A private server (`--standalone`) lives only
+# as long as its client, so there is nothing to ask and no API call to make.
+stop_launched_session() { # $1 session id
+  [ -n "$1" ] || return 0
+  if [ -n "$SERVER" ]; then
+    "$LAUNCH" api POST "/api/session/$1/interrupt" --server "$SERVER" </dev/null >/dev/null 2>&1 \
+      || note "could not interrupt session $1 on $SERVER; stop it with '$LAUNCH api POST /api/session/$1/interrupt --server $SERVER'"
+  fi
+  node --input-type=module -e '
+    const { releasePresence } = await import(process.argv[1]);
+    releasePresence({ sessionId: process.argv[2] });
+  ' "$PRESENCE_LIB" "$1" 2>/dev/null \
+    || note "could not release the beacon of session $1; it ages out in 20 min"
+}
+
 # The newest top-level session opencode created in $CWD since the launch, as
 # `id<TAB>provider/model[#variant]`. Read-only; the store is WAL, so this never blocks it.
 # opencode v2.0.29+ writes to `session_v2` (#47); fall back to `session` when
@@ -344,6 +364,7 @@ printf 'WINDOW_ID=%s\n' "$WID"
 # A `#default` variant is the same run as none, as the store records it.
 WANT="${MODEL%#default}"
 if [ -n "$SESSION" ] && [ "$GOT" != "$WANT" ]; then
+  stop_launched_session "$SESSION"
   close_it
   die "session $SESSION is on model $GOT but was launched as $MODEL — the window was closed at once." 3
 fi

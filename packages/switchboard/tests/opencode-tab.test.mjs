@@ -61,6 +61,10 @@ before(async () => {
       'fi',
       // `session delete` removes the row, as opencode does, unless $state/session-keep says this delete
       // reports success and leaves the row (as a delete that misses a store table does).
+      'if [ "$1" = api ]; then',
+      '  printf \'%s\\n\' "$*" >> "$state/api-calls"',
+      '  exit 0',
+      'fi',
       'if [ "$1" = session ]; then',
       '  printf \'%s\\n\' "$*" >> "$state/session-calls"',
       '  [ -f "$state/session-keep" ] || node -e \'const { DatabaseSync } = require("node:sqlite"); new DatabaseSync(process.env.OPENCODE_TAB_DB).prepare("DELETE FROM session WHERE id = ?").run(process.argv[1]);\' "${@: -1}"',
@@ -108,7 +112,7 @@ after(async () => {
 // Fresh store and state for each test; `session` rows are what opencode
 // writes when the TUI starts in a directory.
 beforeEach(async () => {
-  for (const f of ['launch-args', 'probe-calls', 'probe-session', 'session-calls', 'session-keep', 'probe-fail', 'probe-hang', 'probe-402-rc0', 'closed', 'nokitty', 'gone', 'ls-fail', 'ls-fail-after', 'ls-count', 'claim-calls', 'claim-rc', 'presence.json', 'ls-fail-after-launch', 'launched', 'opencode-tab-launched.' + os.userInfo().uid]) {
+  for (const f of ['launch-args', 'probe-calls', 'probe-session', 'session-calls', 'session-keep', 'probe-fail', 'probe-hang', 'probe-402-rc0', 'closed', 'nokitty', 'gone', 'ls-fail', 'ls-fail-after', 'ls-count', 'claim-calls', 'claim-rc', 'presence.json', 'ls-fail-after-launch', 'launched', 'api-calls', 'opencode-tab-launched.' + os.userInfo().uid]) {
     await fs.rm(path.join(stateDir, f), { force: true });
   }
   await fs.rm(db, { force: true });
@@ -271,13 +275,71 @@ test('a stored variant of default equals no variant, and #default asked equals n
   assert.equal(r2.code, 0, r2.err);
 });
 
-test('a variant mismatch still closes the window and exits 3', async () => {
-  await beacon(WID);
-  addSession('ses_badvar', MODEL, { variant: 'high' });
-  const r = await tab(['--title', 'opencode: test', '--brief', brief, '--model', `${MODEL}#medium`, '--cwd', cwd]);
-  assert.equal(r.code, 3);
-  assert.match(r.err, /is on model .*#high but was launched as/);
-  assert.match(await fs.readFile(path.join(stateDir, 'closed'), 'utf8'), new RegExp(`id:${WID}`));
+// A presence row as a session's plugin (or this launcher) records it, in its own
+// switchboard store: the launcher's beacon release must land in that store.
+const presenceStore = async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'octab-sb-'));
+  const lib = fileURLToPath(new URL('../lib/presence.mjs', import.meta.url));
+  const libRun = (code, ...args) =>
+    run(process.execPath, ['--input-type=module', '-e', code, lib, ...args], {
+      env: isolatedEnv({ AGENT_SWITCHBOARD_DIR: dir }),
+    });
+  return {
+    dir,
+    record: (sessionId, windowId) =>
+      libRun(
+        'const p = await import(process.argv[1]); p.recordPresence({ cwd: process.argv[2], sessionId: process.argv[3], mailbox: true, windowId: Number(process.argv[4]) });',
+        cwd,
+        sessionId,
+        String(windowId),
+      ),
+    sessions: async () =>
+      JSON.parse(
+        (
+          await libRun(
+            'const p = await import(process.argv[1]); console.log(JSON.stringify(p.readAllPresence().map((b) => b.sessionId)));',
+          )
+        ).stdout.trim(),
+      ),
+  };
+};
+
+test('a variant mismatch stops the session it launched: interrupt on its server, beacon released, then the window closes', async () => {
+  const store = await presenceStore();
+  const server = 'http://127.0.0.1:4999';
+  try {
+    await beacon(WID);
+    addSession('ses_badvar', MODEL, { variant: 'high' });
+    await store.record('ses_badvar', WID);
+    const r = await tab([...full(), '--server', server], { AGENT_SWITCHBOARD_DIR: store.dir });
+    assert.equal(r.code, 3);
+    assert.match(r.err, /is on model .*#high but was launched as/);
+    const api = await fs.readFile(path.join(stateDir, 'api-calls'), 'utf8');
+    assert.match(api, new RegExp(`POST /api/session/ses_badvar/interrupt --server ${server}`));
+    assert.deepEqual(await store.sessions(), []);
+    assert.match(await fs.readFile(path.join(stateDir, 'closed'), 'utf8'), new RegExp(`id:${WID}`));
+  } finally {
+    await fs.rm(store.dir, { recursive: true, force: true });
+  }
+});
+
+test('a variant mismatch on a private server closes the window and releases the beacon, without an API call', async () => {
+  const store = await presenceStore();
+  try {
+    await beacon(WID);
+    addSession('ses_badvar', MODEL, { variant: 'high' });
+    await store.record('ses_badvar', WID);
+    const r = await tab(['--title', 'opencode: test', '--brief', brief, '--model', `${MODEL}#medium`, '--cwd', cwd], {
+      AGENT_SWITCHBOARD_DIR: store.dir,
+    });
+    assert.equal(r.code, 3);
+    assert.match(r.err, /is on model .*#high but was launched as/);
+    assert.equal(await exists('api-calls'), false);
+    assert.deepEqual(await store.sessions(), []);
+    assert.match(await fs.readFile(path.join(stateDir, 'closed'), 'utf8'), new RegExp(`id:${WID}`));
+  } finally {
+    await fs.rm(store.dir, { recursive: true, force: true });
+  }
 });
 
 test('no beacon in the store: the launcher records one from the session and window it launched', async () => {
