@@ -517,7 +517,7 @@ export const queuedNoteLine = (item) => {
 
 // The queue a `queue` delivery leaves for a seat whose turn never ends: the
 // server holds every item with `delivery: queue` until the current work
-// finishes, which a seat looping inside one turn never does (window 3 held 18
+// finishes, which a seat looping inside one turn never does (one seat held 18
 // notes for this reason on 2026-11-28). A drain turns that backlog back into
 // ONE steer item — delivered before the agent's next model call, mid-work —
 // carrying every note's text and the time it was queued. The originals are

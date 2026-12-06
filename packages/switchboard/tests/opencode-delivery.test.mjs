@@ -210,7 +210,7 @@ test('a prompt held in the session inbox is delivered, not unproven', async () =
 });
 
 // The ruling of 2026-11-28: a `queue` item is delivered only when the current
-// work ends, and a seat looping inside one turn never ends it — window 3 held
+// work ends, and a seat looping inside one turn never ends it — one seat held
 // 18 notes that way. The drain turns the backlog into ONE steer, delivered
 // before the agent's next model call, and each note carries the time it was
 // queued so a stale one is visible as stale.

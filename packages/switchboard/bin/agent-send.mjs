@@ -158,7 +158,7 @@ const usage = () => `Usage:
                 even mid-turn, and any backlog the inbox still holds as queue
                 goes as ONE combined note carrying each note and the time it
                 was queued (a seat looping inside one turn never ends it, which
-                is how window 3 held 18 notes on 2026-11-28). So --queue is safe to
+                is how one seat held 18 notes on 2026-11-28). So --queue is safe to
                 send to an idle seat. The wait is unbounded unless --deadline
                 caps it, and a recipient with no kitty window to read waits
                 for its own drain

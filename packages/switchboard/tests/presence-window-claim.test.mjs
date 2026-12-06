@@ -1,12 +1,12 @@
 // A window claim belongs to the session that can prove it (#3476).
 //
 // Two shapes from the live store, 2026-11-27:
-//   - a session that once held window 27 kept claiming it on every later tree
+//   - a session that once held a window kept claiming it on every later tree
 //     row for 7 days, because a writer with no window could not clear it
 //     (`window_id = COALESCE(?, window_id)`), so one window matched several
 //     live sessions;
 //   - four rows written on 2026-11-23 (session id `t`, no host, no pid) were
-//     the only claimants of window 28 and `--to 28` resolved to one of them,
+//     the only claimants of a window and `--to <id>` resolved to one of them,
 //     because a legacy-idle row parked for a window that merely runs some
 //     agent, whatever cwd the row names.
 //
