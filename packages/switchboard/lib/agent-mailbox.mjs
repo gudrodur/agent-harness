@@ -277,7 +277,7 @@ const idleOf = (all, { now = Date.now(), wins = null, agentWindows = undefined }
       // only evidence it has; the window must at least agree on the tree. A
       // row whose cwd is not the window's cwd is another tab's seat, or a row
       // whose window an older writer froze, and never this window's (#3476:
-      // four rows from 2026-11-23 answered window 28 that way, with a session
+      // four rows from 2026-11-23 answered one window that way, with a session
       // id no harness mints).
       parked = (b) =>
         byId.has(Number(b.windowId)) &&
@@ -631,8 +631,8 @@ export const resolveRecipient = (target, { presenceFile: file, senderSessionId =
   }
 
   let matches = wins.filter((w) => w.title.includes(target) || w.tabTitle.includes(target));
-  // A slot name (`w1`) is the whole `wN:` token a seat's title starts with, so it
-  // must not also match `w10:` (#2831): an exact slot match wins over the substring.
+  // A slot name (`w<N>`) is the whole `w<N>:` token a seat's title starts with, so it
+  // must not also match a longer slot with the same leading digits (#2831): an exact slot match wins.
   if (/^w\d+$/.test(target)) {
     const slot = matches.filter((w) => w.title.startsWith(`${target}:`) || w.tabTitle.startsWith(`${target}:`));
     if (slot.length) matches = slot;

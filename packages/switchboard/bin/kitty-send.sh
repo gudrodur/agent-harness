@@ -744,8 +744,8 @@ case "$TO" in
   ''|*[!0-9]*)
     kitty_ls_full fresh || { kitty_diag; die "kitty remote control unavailable (is this a kitty terminal with allow_remote_control on?) — cannot resolve --to $TO (nothing was sent)$KITTY_DIAG" 12; }
     matches=$(win_table | awk -F'\t' -v pat="$TO" 'index($2, pat) || index($3, pat) { print $1 "\t" ($3 == "" ? $2 : $3) }')
-    # A slot name (w1) is the whole "wN:" token a seat title starts with: it must not
-    # also match w10 (#2831), so an exact slot match wins over the substring.
+    # A slot name (w<N>) is the whole "w<N>:" token a seat title starts with: it must not
+    # also match a longer slot with the same leading digits (#2831), so an exact slot wins.
     case "$TO" in
       w[0-9]*)
         case "$TO" in *[!0-9w]*|w) ;; *)

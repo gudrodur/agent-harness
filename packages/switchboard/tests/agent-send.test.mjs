@@ -197,7 +197,7 @@ test('resolveRecipient refuses a title that matches two windows', () => {
   assert.throws(() => resolveRecipient('review', { presenceFile: presFile }), /ambiguous/);
 });
 
-test('a slot name matches the whole wN: token, so w1 is not w10 (#2831)', () => {
+test('a slot name matches the whole slot token, so a one-digit slot is not a two-digit one (#2831)', () => {
   const saved = fs.readFileSync(kittyLs, 'utf8');
   fs.writeFileSync(kittyLs, JSON.stringify([{
     tabs: [{
