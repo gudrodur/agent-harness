@@ -41,6 +41,14 @@
 #   * The model is proven from opencode's own store: the `session` row it
 #     writes for the new tab names its directory and its model, so the proof is
 #     a row, not a status bar read off the screen.
+#   * The row is tied to THIS window by the brief: the launcher passes the
+#     brief as `--prompt`, so opencode stores it as the session's first user
+#     message. A session whose first user message is not this brief belongs to
+#     another tab — three launches started within a second all typed
+#     different briefs into one cwd, and taking the newest row gave each of
+#     them its neighbour's session (agent-harness#110). No tie, no SESSION:
+#     the launcher says so and exits 3 rather than print an id it cannot
+#     prove.
 #   * The Cloudflare MCP tokens come from the companion configuration repo's opencode launcher,
 #     which this execs rather than the bare binary.
 #   * A tab launched from a kitty window carries that window's id as AGENT_DISPATCHED_BY, as
@@ -72,6 +80,7 @@ note() { printf '%s\n' "opencode-tab: $*" >&2; }
 LAUNCH="${OPENCODE_TAB_LAUNCH:-$(config_root)/scripts/opencode-launch.sh}"
 DB="${OPENCODE_TAB_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db}"
 PRESENCE_LIB="$HERE/../lib/presence.mjs"
+CLIENT_SESSION_LIB="$HERE/../lib/opencode-client-session.mjs"
 # The beacons, as {"beacons":[...]}, from this checkout's presence lib: # same store the --close release writes to, whichever AGENT_SWITCHBOARD_DB # caller pinned (the companion repo's delegator pins its own).
 presence_json() {
   if [ -n "${OPENCODE_TAB_PRESENCE:-}" ]; then "$OPENCODE_TAB_PRESENCE"; return; fi
@@ -305,33 +314,38 @@ stop_launched_session() { # $1 session id
     || note "could not release the beacon of session $1; it ages out in 20 min"
 }
 
-# The newest top-level session opencode created in $CWD since the launch, as
-# `id<TAB>provider/model[#variant]`. Read-only; the store is WAL, so this never blocks it.
-# opencode v2.0.29+ writes to `session_v2` (#47); fall back to `session` when
-# `session_v2` is absent or holds no newer matching row.
+# The top-level sessions opencode created in $CWD since the launch whose FIRST
+# user message is this launcher's own brief, as `id<TAB>provider/model[#variant]`,
+# one line per match. Read-only; the store is WAL, so this never blocks it.
+#
+# The brief is the tie (agent-harness#110). It is unique per launch — it names
+# the brief's absolute path, and the slot claim already refuses a second live
+# seat on the same brief in the same cwd — so a session carrying another brief
+# as its first user message is another tab's, however new its row is. Three
+# launches started within a second in one cwd each took the neighbour's
+# session when the proof was "the newest row". The tie itself lives in
+# lib/opencode-client-session.mjs, the module that already resolves a window's
+# session from its client's `--prompt` (agent-send and kitty-send refuse a
+# window it cannot prove); this asks it about the prompt this launcher typed.
 new_session() {
   [ -r "$DB" ] || return 0
-  node - "$DB" "$CWD" "$START_MS" <<'JS' 2>/dev/null
-process.emitWarning = () => {};
-const { DatabaseSync } = require('node:sqlite');
-const [db, cwd, since] = process.argv.slice(2);
-const d = new DatabaseSync(db, { readOnly: true });
-const tables = d
-  .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session_v2','session') ORDER BY CASE name WHEN 'session_v2' THEN 0 ELSE 1 END")
-  .all()
-  .map((row) => row.name);
-let r = null;
-for (const t of tables) {
-  r = d
-    .prepare(`SELECT id, model FROM ${t} WHERE directory = ? AND parent_id IS NULL AND time_created >= ? ORDER BY time_created DESC LIMIT 1`)
-    .get(cwd, Number(since) - 2000);
-  if (r) break;
+  # The lib comes through the environment: `node -e` would make the module's own
+  # CLI think the file in argv[1] started the process, and that CLI reads stdin.
+  OPENCODE_TAB_CLIENT_SESSION="$CLIENT_SESSION_LIB" node --input-type=module -e '
+const { sessionsOpenedWith } = await import(process.env.OPENCODE_TAB_CLIENT_SESSION);
+const rows = sessionsOpenedWith(process.argv[1], { dbPath: process.argv[2], startMs: Number(process.argv[3]), cwd: process.argv[4] });
+// null is "cannot tell" (an unreadable store), which is no proof either.
+if (!rows) process.exit(0);
+for (const r of rows) {
+  let m = {};
+  try { m = JSON.parse(r.model || "{}"); } catch {}
+  const v = m.variant && m.variant !== "default" ? `#${m.variant}` : "";
+  console.log(`${r.id}\t${m.providerID ?? "?"}/${m.id ?? "?"}${v}`);
 }
-if (r) { let m = {}; try { m = JSON.parse(r.model || '{}'); } catch {} const v = m.variant && m.variant !== 'default' ? `#${m.variant}` : ''; console.log(`${r.id}\t${m.providerID ?? '?'}/${m.id ?? '?'}${v}`); }
-JS
+' "$MSG" "$DB" "$START_MS" "$CWD" </dev/null 2>/dev/null
 }
 
-beacon=0; SESSION=""; GOT=""
+beacon=0; SESSION=""; GOT=""; AMBIG=0
 for _ in $(seq 1 45); do
   sleep 2
   if ! kill -0 "$WPID" 2>/dev/null; then
@@ -343,16 +357,24 @@ for _ in $(seq 1 45); do
   if [ "$beacon" = 0 ] && printf '%s' "$beacons" | jq -e --argjson w "$WID" '.beacons[] | select(.windowId == $w)' >/dev/null 2>&1; then
     beacon=1
   fi
-  line=$(new_session)
-  if [ -n "$line" ]; then
+  lines=$(new_session)
+  if [ -n "$lines" ]; then
     # A session another window's beacon already names is that tab's session,
     # not this one's: two tabs opened in one cwd within a couple of seconds
-    # both see the same newest row.
-    cand=${line%%$'\t'*}
-    if printf '%s' "$beacons" | jq -e --arg s "$cand" --argjson w "$WID" \
-         '[.beacons[] | select(.sessionId == $s and .windowId != null and .windowId != $w)] | length == 0' >/dev/null 2>&1; then
-      SESSION=$cand; GOT=${line#*$'\t'}
-    fi
+    # can match the same brief only if the slot claim let a second seat in.
+    found=0; SESSION=""; GOT=""
+    while IFS=$'\t' read -r cand got; do
+      [ -n "$cand" ] || continue
+      if printf '%s' "$beacons" | jq -e --arg s "$cand" --argjson w "$WID" \
+           '[.beacons[] | select(.sessionId == $s and .windowId != null and .windowId != $w)] | length == 0' >/dev/null 2>&1; then
+        found=$((found + 1)); SESSION=$cand; GOT=$got
+      fi
+    done <<< "$lines"
+    # Two sessions carrying this exact brief as their first message, none
+    # claimed by another window: which one this window opened is unprovable,
+    # so no id is printed. The pass keeps polling, because the other tab's
+    # beacon may yet arrive and settle it.
+    if [ "$found" -gt 1 ]; then AMBIG=$found; SESSION=""; GOT=""; fi
   fi
   # The session row is the proof of start; waiting for someone else's beacon
   # for the full 90 s is what made a new tab look unstarted (and made the
@@ -381,5 +403,9 @@ if [ -n "$SESSION" ]; then
   printf 'CLOSE_WITH=%s --close %s\n' "$0" "$WID"
   exit 0
 fi
-note "not proven within 90 s (beacon=$beacon session=none) — go look at window $WID before assuming it is working"
+if [ "$AMBIG" -gt 0 ]; then
+  note "not proven: $AMBIG sessions in $CWD carry this brief as their first message and no other window's beacon claims either, so which one window $WID opened cannot be told. Look at window $WID; nothing printed is safe to name a seat by."
+  exit 3
+fi
+note "not proven within 90 s (beacon=$beacon session=none): no session in $CWD carries this brief as its first user message — go look at window $WID before assuming it is working"
 exit 3

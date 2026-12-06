@@ -53,7 +53,7 @@
 
 The comment block at the top of `bin/kitty-send.sh` is the authority.
 
-Launchers (`opencode-tab.sh`, `claude-tab.sh`): exit 2 means no terminal remote control, or kitty is overloaded and backing off, before any tab opened (the message says until when; fall back to headless and say so); exit 3 means a tab opened but its start is not proven: the session started on another model and the tab was closed, or kitty stopped answering after the launch (the pid read is retried first, `AGENT_LAUNCH_PID_TRIES`, default 6), in which case the tab is left open with a state row whose pid is `?` and its brief claimed. Never fall back to headless or relaunch on 3: the brief would run twice. A launch never exits 2 once `kitty @ launch` has returned a window id.
+Launchers (`opencode-tab.sh`, `claude-tab.sh`): exit 2 means no terminal remote control, or kitty is overloaded and backing off, before any tab opened (the message says until when; fall back to headless and say so); exit 3 means a tab opened but its start is not proven: the session started on another model and the tab was closed, kitty stopped answering after the launch (the pid read is retried first, `AGENT_LAUNCH_PID_TRIES`, default 6), in which case the tab is left open with a state row whose pid is `?` and its brief claimed, or no session carries the brief this launch typed — or two do, when no beacon settles it — in which case the tab is left open and no session id is printed, since naming either would name the neighbour's. Never fall back to headless or relaunch on 3: the brief would run twice, and a relaunch adds another session carrying the same brief. A launch never exits 2 once `kitty @ launch` has returned a window id.
 
 ## claude-tab.sh --retire and --reseat
 

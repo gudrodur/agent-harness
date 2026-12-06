@@ -19,6 +19,7 @@ import {
   promptKey,
   promptOf,
   resolveWindowSession,
+  sessionsOpenedWith,
   sessionNamedBy,
 } from '../lib/opencode-client-session.mjs';
 
@@ -131,6 +132,31 @@ test('a prompt that is exactly one session\'s first user message proves that ses
   assert.equal(resolveWindowSession(win(mini(`\n ${BRIEF} \n`)), { dbPath: db }).id, 'ses_aaaa0001');
   // A later user row is not the first: a follow-up proves nothing.
   assert.equal(resolveWindowSession(win(mini('a later follow-up, long enough to count')), { dbPath: db }).reason, 'opencode-session-unmatched');
+});
+
+// The launcher that starts the client itself knows the prompt and when it
+// started, so it asks for the rows, not a single answer: it may act on 0, 1 or
+// many, and it must read the model the session ran as well (agent-harness#110).
+test('sessionsOpenedWith: the rows, the model, and "cannot tell" kept apart from "none"', () => {
+  const db = store([{ id: 'ses_aaaa0001', brief: BRIEF, at: NOW - 1000 }]);
+  const rows = sessionsOpenedWith(BRIEF, { dbPath: db, startMs: NOW });
+  assert.deepEqual(rows.map((r) => r.id), ['ses_aaaa0001']);
+  assert.equal(rows[0].model, '{}', 'the model the session ran is returned for the caller to prove');
+  // Two sessions opened with the same brief come back as two: refusing is the caller's call.
+  const twice = store([
+    { id: 'ses_aaaa0001', brief: BRIEF, at: NOW - 1000 },
+    { id: 'ses_aaaa0002', brief: BRIEF, at: NOW - 500 },
+  ]);
+  assert.deepEqual(sessionsOpenedWith(BRIEF, { dbPath: twice, startMs: NOW }).map((r) => r.id), ['ses_aaaa0001', 'ses_aaaa0002']);
+  // A session outside the range the client's start bounds is not its (here an hour old).
+  const far = store([{ id: 'ses_aaaa0003', brief: BRIEF, at: NOW - 3_600_000 }]);
+  assert.deepEqual(sessionsOpenedWith(BRIEF, { dbPath: far, startMs: NOW }), []);
+  // A known cwd drops another checkout's session with the same brief.
+  assert.deepEqual(sessionsOpenedWith(BRIEF, { dbPath: db, startMs: NOW, cwd: '/somewhere/else' }), []);
+  // An unreadable store is "cannot tell", never "none".
+  assert.equal(sessionsOpenedWith(BRIEF, { dbPath: path.join(dir, 'no-such-store.db'), startMs: NOW }), null);
+  // Under the floor a prompt proves nothing, so it is not even looked up.
+  assert.deepEqual(sessionsOpenedWith('short brief', { dbPath: db, startMs: NOW }), []);
 });
 
 test('a prompt that opened two sessions, none, or is too short names no session', () => {
