@@ -11,6 +11,9 @@
 //   default range: every commit reachable from HEAD and not from the bundle's `base` (the commit after which the
 //   repository was fixed forward); --range FROM..TO scans that range instead (a pull request, a push).
 //   The tree at HEAD is always scanned whole.
+// Known limits: a name split by a line wrap or written in CamelCase is not found; a single-word repo
+//   name is caught only as owner/name, in a URL and as name#N (it is as often an ordinary word); a hash hides a name
+//   from a reader, not from a guesser. Accents, case, - _ and zero-width characters inside a name are normalised.
 // Exit 0 = clean, 1 = hits, 2 = could not scan (no bundle, empty pattern sets, empty tree, unknown commit).
 // Node built-ins only, so a hosted runner needs nothing installed.
 
@@ -20,13 +23,34 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const VERSION = 1;
+const VERSION = 2; // 2: repo names take - and _ only, orgExact set, fold table in the bundle; a v1 bundle or guard exits 2
 const CLASSES = ['private-ref', 'private-slug', 'home-path', 'seat', 'org-name'];
-const SET_NAMES = ['ref', 'refBare', 'slug', 'org', 'homeUser', 'homeSuffix'];
+const SET_NAMES = ['ref', 'refBare', 'slug', 'org', 'orgExact', 'homeUser', 'homeSuffix'];
 
 const isWord = (c) => c !== undefined && /\w/.test(c);
 const isAlnum = (c) => c !== undefined && /[A-Za-z0-9]/.test(c);
+const isUniAlnum = (c) => c !== undefined && /[\p{L}\p{N}]/u.test(c);
+const isUniLetter = (c) => c !== undefined && /\p{L}/u.test(c);
 const isLetter = (c) => c !== undefined && /[A-Za-z]/.test(c);
+
+/**
+ * Fold accents and the ISNIC letters, keeping case: NFKD, drop combining and format marks, then the bundle's `fold` table
+ * (þ→th, ð→d, æ→ae, ö→o; the export writes it from the maintainer's one table, so none is retyped here).
+ * The same steps fold the scanned text and the names before hashing.
+ */
+export const makeFold = (table = {}) => (s) => {
+  if (/^[\x00-\x7f]*$/.test(s)) return s;
+  let out = '';
+  // NFKD, then drop combining marks and format characters (zero-width, soft hyphen).
+  for (const c of s.normalize('NFKD').replace(/[\p{M}\p{Cf}]/gu, '')) {
+    const t = table[c.toLowerCase()];
+    out += t === undefined ? c : c === c.toLowerCase() ? t : t[0].toUpperCase() + t.slice(1);
+  }
+  return out;
+};
+
+/** A name as hashed: lower case, with _ the same as - and, for an org or product name (ws), whitespace too. */
+export const sepNorm = (s, ws = false) => s.toLowerCase().replace(ws ? /[_\s]/g : /_/g, '-');
 
 /** The hash the export script uses: salt, set name and token (lower-cased for the case-insensitive sets). */
 export const hashToken = (salt, set, token) => createHash('sha256').update(`${salt}\0${set}\0${token}`).digest('hex').slice(0, 32);
@@ -35,7 +59,9 @@ export const hashToken = (salt, set, token) => createHash('sha256').update(`${sa
 export function compile(bundle) {
   const sets = Object.fromEntries(SET_NAMES.map((k) => [k, new Set(bundle.sets?.[k] ?? [])]));
   const lengths = bundle.lengths ?? {};
-  const has = (set, token, fold = true) => sets[set].has(hashToken(bundle.salt, set, fold ? token.toLowerCase() : token));
+  const foldText = makeFold(bundle.fold);
+  // sep: 'repo' (_ is -), 'org' (_ and whitespace are -) or null (lower case only)
+  const has = (set, token, fold = true, sep = null) => sets[set].has(hashToken(bundle.salt, set, sep ? sepNorm(token, sep === 'org') : fold ? token.toLowerCase() : token));
   const seat = new RegExp(bundle.seat, 'i');
   const url = /https?:\/\/(?:www\.)?github\.com\/[\w.-]+\/([\w.-]+)\/(?:(?:issues|pull)\/\d+|(?:commit|blob|tree)\/[\w./-]+)/gi;
   const qualified = /(?<![\w./-])[\w.-]+\/([\w.-]+)(?=#\d+\b|@[0-9a-f]{7,40}\b)/gi;
@@ -45,13 +71,13 @@ export function compile(bundle) {
 
   // A token of one of the set's lengths starting at i, with the class's boundary on each side. Every name starts
   // with an ASCII letter or digit (the export asserts it), so no other position can start one.
-  const atLengths = (line, set, okBefore, okAfter) => {
+  const atLengths = (line, set, okBefore, okAfter, sep = null) => {
     for (let i = 0; i < line.length; i++) {
       if (!isAlnum(line[i]) || !okBefore(line[i - 1])) continue;
       for (const n of lengths[set] ?? []) {
         if (i + n > line.length || !okAfter(line[i + n])) continue;
         const tok = line.slice(i, i + n);
-        if (has(set, tok)) return tok;
+        if (has(set, tok, true, sep)) return tok;
       }
     }
     return null;
@@ -63,7 +89,7 @@ export function compile(bundle) {
   };
   const finders = {
     'private-ref': (l) => firstCapture(url, l, 'ref') ?? firstCapture(qualified, l, 'ref') ?? firstCapture(bare, l, 'refBare'),
-    'private-slug': (l) => atLengths(l, 'slug', (c) => !(isWord(c) || c === '-'), (c) => !(isWord(c) || c === '-')),
+    'private-slug': (l) => atLengths(l, 'slug', (c) => !(isWord(c) || c === '-'), (c) => !(isWord(c) || c === '-'), 'repo'),
     'home-path': (l) => {
       const abs = firstCapture(homeAbs, l, 'homeUser', false);
       if (abs) return abs;
@@ -78,13 +104,16 @@ export function compile(bundle) {
       return null;
     },
     seat: (l) => seat.exec(l)?.[0] ?? null,
-    'org-name': (l) => atLengths(l, 'org', (c) => !isAlnum(c), (c) => !isLetter(c)),
+    // An org that is also an ordinary accented word is looked up on the unfolded line (its own spelling only).
+    'org-name': (l, raw) => atLengths(l, 'org', (c) => !isAlnum(c), (c) => !isLetter(c), 'org')
+      ?? atLengths(raw, 'orgExact', (c) => !isUniAlnum(c), (c) => !isUniLetter(c), 'org'),
   };
   return {
-    classify(line) {
+    classify(rawLine) {
+      const line = foldText(rawLine);
       const out = [];
       for (const c of CLASSES) {
-        const match = finders[c](line);
+        const match = finders[c](line, rawLine);
         if (match != null) out.push({ class: c, match });
       }
       return out;

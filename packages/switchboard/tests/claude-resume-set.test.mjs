@@ -231,13 +231,13 @@ const row = (sessionId, extra = {}) => ({ sessionId, cwd, model: 'opus', rc: fal
 
 test('--replay resumes each row through claude-tab.sh and skips one that is live already', async () => {
   await record(flagged.pid, LIVE, { procStart: await procStart(flagged.pid) });
-  await snapshotFile([row(LIVE), row(DEAD, { rc: true, rcName: 'xj greenfield' })]);
+  await snapshotFile([row(LIVE), row(DEAD, { rc: true, rcName: 'example org' })]);
   const r = await set(['--replay']);
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, new RegExp(`^SKIP ${LIVE} live in pid ${flagged.pid}$`, 'm'));
   assert.match(r.out, new RegExp(`^OK ${DEAD} WINDOW_ID=4242$`, 'm'));
   const calls = await fs.readFile(path.join(root, 'tab-calls'), 'utf8');
-  assert.equal(calls, `--resume ${DEAD} --title claude: t --model opus --rc xj greenfield\n`);
+  assert.equal(calls, `--resume ${DEAD} --title claude: t --model opus --rc example org\n`);
 });
 
 test('--replay passes --role for a row with a role and omits it for a null role', async () => {
