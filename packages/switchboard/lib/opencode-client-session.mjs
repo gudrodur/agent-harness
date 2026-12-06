@@ -166,6 +166,33 @@ const openDb = (file) => {
 
 const unproven = (reason, why) => ({ client: true, reason, why });
 
+// The top-level sessions a prompt opened: the session's FIRST user message,
+// compared through promptKey, inside the range the client's start time bounds
+// (`startMs`, else its window's birth, else unbounded). The one tie both
+// callers below use: resolveOne for a window that is already running, and
+// sessionsOpenedWith for a launcher that started the client itself. A session
+// in another directory is never this client's when `cwd` is known; the
+// directory alone proves nothing, though — every lane shares it.
+const promptRows = (db, want, { startMs = null, birthMs = null, cwd = null } = {}) => {
+  const lower = startMs ?? birthMs;
+  const since = lower == null ? -1e18 : lower - CLOCK_SLACK_MS;
+  const until = startMs == null ? 1e18 : startMs + CLOCK_SLACK_MS + PROMPT_START_WINDOW_MS;
+  // Compared in JS through the one normaliser (SQLite's trim() strips spaces only).
+  const rows = db.all(
+    `SELECT s.id AS id, s.model AS model, json_extract(m.data, '$.text') AS text FROM session_v2 s
+       JOIN session_message m ON m.session_id = s.id AND m.type = 'user'
+        AND m.seq = (SELECT MIN(seq) FROM session_message WHERE session_id = s.id AND type = 'user')
+      WHERE s.parent_id IS NULL AND s.time_created >= ? AND s.time_created <= ?
+        AND (? IS NULL OR s.directory = ?)
+      ORDER BY s.time_created`,
+    Number.isFinite(since) ? since : -1e18,
+    Number.isFinite(until) ? until : 1e18,
+    cwd,
+    cwd,
+  );
+  return rows.filter((r) => promptKey(r.text) === want);
+};
+
 // One client's session against the store. `startMs` is when the client process
 // began, `birthMs` its window's birth (either null when unknown): the first
 // bounds the sessions its prompt can have opened on both sides, the second only
@@ -185,21 +212,7 @@ const resolveOne = (db, argv, { startMs = null, birthMs = null } = {}) => {
   if (prompt.length < MIN_PROMPT_CHARS) {
     return unproven(SESSION_REASONS.short, `the client's --prompt is under ${MIN_PROMPT_CHARS} characters, too short to identify one session`);
   }
-  const lower = startMs ?? birthMs;
-  const since = lower == null ? -Infinity : lower - CLOCK_SLACK_MS;
-  const until = startMs == null ? Infinity : startMs + CLOCK_SLACK_MS + PROMPT_START_WINDOW_MS;
-  // The first user message of every top-level session in range, compared in JS
-  // through the one normaliser (SQLite's trim() strips spaces only).
-  const candidates = db.all(
-    `SELECT s.id AS id, json_extract(m.data, '$.text') AS text FROM session_v2 s
-       JOIN session_message m ON m.session_id = s.id AND m.type = 'user'
-        AND m.seq = (SELECT MIN(seq) FROM session_message WHERE session_id = s.id AND type = 'user')
-      WHERE s.parent_id IS NULL AND s.time_created >= ? AND s.time_created <= ?
-      ORDER BY s.time_created`,
-    Number.isFinite(since) ? since : -1e18,
-    Number.isFinite(until) ? until : 1e18,
-  );
-  const rows = candidates.filter((r) => promptKey(r.text) === prompt);
+  const rows = promptRows(db, prompt, { startMs, birthMs });
   if (rows.length === 1) return { client: true, id: rows[0].id, by: 'prompt' };
   if (rows.length === 0) {
     return unproven(SESSION_REASONS.unmatched, 'no session opened with the client\'s --prompt began after this client did');
@@ -262,6 +275,23 @@ export const resolveWindowSession = (win, { dbPath, procDir = '/proc' } = {}) =>
 
 export const defaultOpencodeDb = () =>
   process.env.OPENCODE_TAB_DB ?? path.join(process.env.XDG_DATA_HOME ?? path.join(process.env.HOME ?? '', '.local', 'share'), 'opencode', 'opencode.db');
+
+// The sessions a known prompt opened, for a launcher that starts the client
+// itself and so knows both the prompt and when it started (opencode-tab.sh):
+// the same tie as proof 2, without a /proc read. `startMs` bounds it as the
+// client's own start does for a running window; `cwd` drops a session in
+// another checkout. Rows carry the model the session ran, so a caller that must
+// also prove the model can. An empty array is "none"; null is "cannot tell:
+// the store is unreadable", which is never the same answer.
+export const sessionsOpenedWith = (prompt, { dbPath = defaultOpencodeDb(), startMs = null, cwd = null } = {}) => {
+  const want = promptKey(prompt);
+  if (want.length < MIN_PROMPT_CHARS) return [];
+  let db;
+  try { db = openDb(dbPath); } catch { return null; }
+  try { return promptRows(db, want, { startMs, cwd }); } finally {
+    try { db.close(); } catch { /* already gone */ }
+  }
+};
 
 // --- CLI -----------------------------------------------------------------------
 const main = () => {

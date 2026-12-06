@@ -49,7 +49,7 @@ before(async () => {
       'if [ "$1" = run ]; then',
       '  printf \'%s | cwd=%s\\n\' "$*" "$PWD" >> "$state/probe-calls"',
       // Like opencode, the run writes a session row for its cwd, before it answers or hangs.
-      '  node -e \'const { DatabaseSync } = require("node:sqlite"); const d = new DatabaseSync(process.env.OPENCODE_TAB_DB); d.prepare("INSERT INTO session VALUES (?, ?, ?, NULL, ?)").run(process.argv[1], process.cwd(), "{}", Date.now() - 5000);\' "ses_probe_$$"',
+      '  node -e \'const { DatabaseSync } = require("node:sqlite"); const d = new DatabaseSync(process.env.OPENCODE_TAB_DB); d.prepare("INSERT INTO session_v2 VALUES (?, ?, ?, NULL, ?)").run(process.argv[1], process.cwd(), "{}", Date.now() - 5000);\' "ses_probe_$$"',
       '  printf \'%s\\n\' "ses_probe_$$" > "$state/probe-session"',
       '  m=""; while [ $# -gt 0 ]; do case "$1" in -m|--model) m="$2"; shift 2 ;; *) shift ;; esac; done',
       '  if [ -f "$state/probe-fail" ] && grep -qxF -- "$m" "$state/probe-fail"; then',
@@ -67,7 +67,7 @@ before(async () => {
       'fi',
       'if [ "$1" = session ]; then',
       '  printf \'%s\\n\' "$*" >> "$state/session-calls"',
-      '  [ -f "$state/session-keep" ] || node -e \'const { DatabaseSync } = require("node:sqlite"); new DatabaseSync(process.env.OPENCODE_TAB_DB).prepare("DELETE FROM session WHERE id = ?").run(process.argv[1]);\' "${@: -1}"',
+      '  [ -f "$state/session-keep" ] || node -e \'const { DatabaseSync } = require("node:sqlite"); new DatabaseSync(process.env.OPENCODE_TAB_DB).prepare("DELETE FROM session_v2 WHERE id = ?").run(process.argv[1]);\' "${@: -1}"',
       '  exit 0',
       'fi',
       'exit 0',
@@ -109,22 +109,41 @@ after(async () => {
   for (const d of [binDir, stateDir, cwd]) await fs.rm(d, { recursive: true, force: true });
 });
 
-// Fresh store and state for each test; `session` rows are what opencode
-// writes when the TUI starts in a directory.
+// Fresh store and state for each test; `session_v2` rows are what opencode
+// v2.0.29+ writes when the TUI starts in a directory, and that is the table the
+// shared resolver reads.
 beforeEach(async () => {
   for (const f of ['launch-args', 'probe-calls', 'probe-session', 'session-calls', 'session-keep', 'probe-fail', 'probe-hang', 'probe-402-rc0', 'closed', 'nokitty', 'gone', 'ls-fail', 'ls-fail-after', 'ls-count', 'claim-calls', 'claim-rc', 'presence.json', 'ls-fail-after-launch', 'launched', 'api-calls', 'opencode-tab-launched.' + os.userInfo().uid]) {
     await fs.rm(path.join(stateDir, f), { force: true });
   }
   await fs.rm(db, { force: true });
   const d = new DatabaseSync(db);
-  d.exec('CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, model TEXT, parent_id TEXT, time_created INTEGER)');
+  // Both tables, as a real store holds them: `session` is the older mirror that
+  // still exists beside `session_v2`, which v2.0.29+ writes and the resolver reads.
+  for (const t of ['session', 'session_v2']) {
+    d.exec(`CREATE TABLE ${t} (id TEXT PRIMARY KEY, directory TEXT, model TEXT, parent_id TEXT, time_created INTEGER)`);
+  }
+  // What the tab's own `mini --prompt <brief>` writes: the brief becomes the
+  // session's first user message, and that message is what ties a session row
+  // to the window it was typed into (agent-harness#110).
+  d.exec('CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT)');
   d.close();
 });
 
-const addSession = (id, model, { dir = cwd, parent = null, at = Date.now() + 60_000, variant } = {}) => {
+// The exact prompt opencode-tab.sh passes as --prompt, so a session the store
+// says this launcher opened carries it as its first user message.
+const promptFor = (which = brief) =>
+  `Read ${which} and carry it out in full. Run the commands rather than reasoning about them. Use absolute paths and 'git -C <dir> ...'.`;
+
+const addSession = (id, model, { dir = cwd, parent = null, at = Date.now() + 60_000, variant, prompt = promptFor() } = {}) => {
   const [providerID, mid] = model.split('/');
   const d = new DatabaseSync(db);
-  d.prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?)').run(id, dir, JSON.stringify({ id: mid, providerID, ...(variant ? { variant } : {}) }), parent, at);
+  const row = [id, dir, JSON.stringify({ id: mid, providerID, ...(variant ? { variant } : {}) }), parent, at];
+  for (const t of ['session', 'session_v2']) d.prepare(`INSERT INTO ${t} VALUES (?, ?, ?, ?, ?)`).run(...row);
+  if (prompt != null) {
+    d.prepare('INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(`msg_${id}`, id, 'user', 0, at, at, JSON.stringify({ time: { created: at }, text: prompt }));
+  }
   d.close();
 };
 const beacon = (windowId) =>
@@ -233,13 +252,9 @@ test('no AGENT_DISPATCHED_BY when the launcher has no numeric KITTY_WINDOW_ID', 
   }
 });
 
-test('reads session_v2 when present (opencode v2.0.29+, #47) and falls back to session when absent', async () => {
+test('reads session_v2, the store opencode v2.0.29+ writes and the shared resolver reads', async () => {
   await beacon(WID);
-  const d = new DatabaseSync(db);
-  d.exec('CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, model TEXT, parent_id TEXT, time_created INTEGER)');
-  const [providerID, mid] = MODEL.split('/');
-  d.prepare('INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?)').run('ses_v2_new', cwd, JSON.stringify({ id: mid, providerID }), null, Date.now() + 60_000);
-  d.close();
+  addSession('ses_v2_new', MODEL);
   const r = await tab(full());
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, /^SESSION=ses_v2_new$/m);
@@ -374,6 +389,43 @@ test('a session older than the launch is not taken as proof', async () => {
   assert.match(r.err, /session=none/);
 });
 
+// agent-harness#110: three launches started within a second in one cwd each
+// printed the neighbour's session, because the proof was "the newest row".
+// The brief is the tie now: the tab's own session is the one whose first user
+// message is this launcher's prompt, however new another tab's row is.
+test('two launches in one cwd: the session carrying this brief is taken, not the newest row', async () => {
+  const other = path.join(stateDir, 'brief-other.md');
+  await fs.writeFile(other, '# Another brief\n');
+  await beacon(WID);
+  addSession('ses_theirs', MODEL, { at: Date.now() + 120_000, prompt: promptFor(other) });
+  addSession('ses_mine', MODEL, { at: Date.now() + 60_000 });
+  const r = await tab(full());
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /^SESSION=ses_mine$/m);
+  assert.doesNotMatch(r.out, /SESSION=ses_theirs/);
+});
+
+test('no session carries this brief: nothing is printed even though a row exists', async () => {
+  const other = path.join(stateDir, 'brief-other.md');
+  await fs.writeFile(other, '# Another brief\n');
+  await beacon(WID);
+  addSession('ses_theirs', MODEL, { prompt: promptFor(other) });
+  const r = await tab(full());
+  assert.equal(r.code, 3);
+  assert.doesNotMatch(r.out, /^SESSION=/m);
+  assert.match(r.err, /carries this brief as its first user message/);
+});
+
+test('two sessions carry the same brief and no beacon settles it: refuse to print either', async () => {
+  await beacon(WID);
+  addSession('ses_a', MODEL, { at: Date.now() + 60_000 });
+  addSession('ses_b', MODEL, { at: Date.now() + 120_000 });
+  const r = await tab(full());
+  assert.equal(r.code, 3);
+  assert.doesNotMatch(r.out, /^SESSION=/m);
+  assert.match(r.err, /cannot be told/);
+});
+
 test('a model whose provider answers 402 is refused before any tab opens', async () => {
   await beacon(WID);
   addSession('ses_new', MODEL);
@@ -427,7 +479,7 @@ for (const [outcome, setup, env] of [
     const calls = await fs.readFile(path.join(stateDir, 'session-calls'), 'utf8').catch(() => '');
     assert.equal(calls, `session delete --standalone ${id}\n`);
     const d = new DatabaseSync(db);
-    assert.equal(d.prepare('SELECT id FROM session WHERE id = ?').get(id), undefined, 'the row is gone');
+    assert.equal(d.prepare('SELECT id FROM session_v2 WHERE id = ?').get(id), undefined, 'the row is gone');
     d.close();
   });
 }
