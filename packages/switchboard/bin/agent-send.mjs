@@ -50,6 +50,12 @@
 // --no-wait returns as soon as the mailbox row is durably written (exit 3),
 // without the ack wait, the idle typing or the kitty fallback.
 //
+// A sender is told, on stderr, about its OWN rows that have waited over
+// AGENT_SEND_STALE_QUEUE_MIN minutes (default 30) on a seat standing at its
+// prompt: nothing is draining them, which is what a seat that reads busy
+// although its screen shows the prompt leaves behind (#65). The exit code and
+// stdout are unchanged; --cancel --id withdraws the row, --now resends it.
+//
 // A send to role:<name> with no live holder queues for the next claimant and,
 // when AGENT_SEND_NOTICE_ROLE names a role, also leaves that role a short
 // notice that mail for <name> has no reader (never for the notice role itself).
@@ -77,6 +83,7 @@ import {
   cancelQueued,
   followRow,
   listSeats,
+  pendingFrom,
   liveRoleHolder,
   mailboxPath,
   presenceSource,
@@ -102,7 +109,7 @@ import { nextDelay } from '../lib/backoff.mjs';
 import { claimRole, describeReopen, SEAT_CLOSED, releaseRole, validateRoleName, withRolesDb } from '../lib/seat-roles.mjs';
 import { recordHandover } from '../lib/seat-handover.mjs';
 import { defaultStorePath, isStoreBusy } from '../lib/store.mjs';
-import { typingVerdict, proofVerdict, endingVerdict, windowIsBusy as recordIsBusy, PROVEN, REFUSED, ENDING_BACKGROUND } from '../lib/typing-proof.mjs';
+import { typingVerdict, proofVerdict, endingVerdict, seatPromptReading, windowIsBusy as recordIsBusy, PROVEN, REFUSED, ENDING_BACKGROUND } from '../lib/typing-proof.mjs';
 
 // --verbose / AGENT_SEND_VERBOSE: the trace of every step. Off, only the final
 // verdict line and errors reach stderr.
@@ -557,6 +564,37 @@ const senderWindowId = () => {
   return Number.isFinite(n) ? n : null;
 };
 
+// A sender's own queued row that nothing drains (#65). A row is delivered when the seat next answers, so a row
+// older than the bound is fine while the seat's turn runs; it is stuck when the seat is at its prompt and the row
+// is still there — the state a seat that reads busy although its screen shows the prompt leaves behind. Said on
+// stderr, once per invocation, at most three rows: exit codes and stdout stay as they were.
+const STALE_QUEUE_MIN = Number(process.env.AGENT_SEND_STALE_QUEUE_MIN ?? 30);
+const staleQueueNotice = () => {
+  if (!Number.isFinite(STALE_QUEUE_MIN) || STALE_QUEUE_MIN <= 0) return;
+  const senderSessionId = senderSessionIdFromEnv();
+  let rows;
+  try {
+    rows = pendingFrom({ from: recipientKey({ cwd: process.cwd(), sessionId: senderSessionId }), olderThanMs: STALE_QUEUE_MIN * 60_000 });
+  } catch {
+    return;
+  }
+  let told = 0;
+  for (const row of rows) {
+    if (told >= 3) return;
+    let win;
+    try {
+      // A mailbox key resolves to the seat's beacon, whose window is `beaconWindowId`; a window target carries `windowId`.
+      const r = resolveRecipient(row.key, { senderSessionId, senderCwd: process.cwd(), senderWindowId: senderWindowId() });
+      win = r?.windowId ?? r?.beaconWindowId ?? null;
+    } catch {
+      continue;
+    }
+    if (win == null || !['idle', 'prompt'].includes(seatPromptReading(win))) continue;
+    told += 1;
+    process.stderr.write(`agent-send: your row ${row.id} to ${row.to} has waited ${Math.round(row.ageMs / 60_000)} min while that seat stands at its prompt, so nothing is draining it; send again with --now, or withdraw it with --cancel --id ${row.id}\n`);
+  }
+};
+
 const main = (argv) => {
   process.title = 'agent-send';
   let to = null;
@@ -760,6 +798,7 @@ const main = (argv) => {
   // Status: ask later what became of a row. The exit code is the verdict, the
   // same codes --cancel uses (0 delivered, 3 pending, 13 withdrawn, 14 no row).
   if (statusQuery) {
+    staleQueueNotice();
     let found;
     try {
       found = followRow({ id: rowId });
@@ -794,6 +833,9 @@ const main = (argv) => {
     const where = mailboxPath('x');
     die(`no row ${rowId} in ${where.endsWith('x.jsonl') ? path.dirname(where) : where}`, 14);
   }
+  // Every other invocation is a send, a cancel or a claim: the sender hears there about its own rows that have
+  // waited, so a seat that reads busy although it stands at its prompt does not hold a message silently.
+  staleQueueNotice();
   // Cancel: withdraw one queued row so a later drain cannot deliver it.
   if (cancel) {
     if (rowId == null) die('--cancel needs --id <row-id> (--to is optional)');

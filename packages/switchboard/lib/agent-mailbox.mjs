@@ -1291,6 +1291,49 @@ export const followRow = ({ id, dir } = {}) => {
   return { ...found, id: cur };
 };
 
+/**
+ * The rows one sender left queued and nothing has drained, older than `olderThanMs` (#65). A sender's id is
+ * not a recipient key, so every mailbox is read; a recipient with no file contributes nothing. Best effort:
+ * an unreadable mailbox yields what could be read, never a throw. Newest last, so a caller reports the oldest.
+ */
+export const pendingFrom = ({ from, olderThanMs = 0, now = Date.now(), dir } = {}) => {
+  /** @type {Map<string, any[]>} */
+  const perKey = new Map();
+  if (useMailboxDb(dir)) {
+    if (!fs.existsSync(defaultStorePath())) return [];
+    for (const r of withMailboxDb((store) => store.all('SELECT recipient_key, row_json FROM mailbox_rows ORDER BY rowid'))) {
+      if (!perKey.has(r.recipient_key)) perKey.set(r.recipient_key, []);
+      perKey.get(r.recipient_key).push(JSON.parse(r.row_json));
+    }
+  } else {
+    let files = [];
+    try {
+      files = fs.readdirSync(resolveMailboxDir(dir)).filter((f) => f.endsWith('.jsonl'));
+    } catch {
+      return [];
+    }
+    for (const f of files) {
+      const key = f.slice(0, -'.jsonl'.length);
+      perKey.set(key, readRows(key, { dir }));
+    }
+  }
+  /** @type {{ id: string, key: string, to: string, ts: string, ageMs: number }[]} */
+  const out = [];
+  for (const [key, rows] of perKey) {
+    const answered = new Set(rows.flatMap((r) => [r?.ack, r?.withdraw]).filter(Boolean));
+    for (const row of rows) {
+      if (!row || row.id == null || row.from !== from) continue;
+      if (answered.has(row.id)) continue;
+      const ts = Date.parse(row.ts);
+      if (!Number.isFinite(ts)) continue;
+      const ageMs = now - ts;
+      if (ageMs < olderThanMs) continue;
+      out.push({ id: row.id, key, to: row.to ?? key, ts: row.ts, ageMs });
+    }
+  }
+  return out.sort((a, b) => b.ageMs - a.ageMs);
+};
+
 // Withdraw a queued row by id: {withdraw: id, ts}. The id is looked up and the
 // withdraw is written under the row's REAL recipient key, never the caller's —
 // a role-addressed send stores its row under the holder's session key, and a

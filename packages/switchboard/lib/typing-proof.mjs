@@ -337,6 +337,42 @@ export const claudeSeatState = ({ status, title = '', lines }) => {
   return why == null ? { state: 'idle', reason: 'its turn has ended; only background work runs' } : { state: 'busy', reason: why };
 };
 
+/**
+ * The screen alone: an empty composer with no turn running above it. Weaker than busyScreenReason by design —
+ * it reads neither the title nor the footer's background list — so a sender can be told that its row has waited
+ * on a seat standing at its prompt even when the record, the title or the footer still says otherwise (#65).
+ * null when the screen cannot be read, false when it shows anything else.
+ */
+export const screenAtPrompt = (lines) => {
+  if (lines == null) return null;
+  if (composerRefusal(lines) != null) return false;
+  const text = lines.map((l) => l.text);
+  const { top, bottom } = composerBounds(text);
+  if (top == null || bottom == null) return false;
+  const footer = text.slice(bottom + 1);
+  if (footer.some((l) => INTERRUPT_RE.test(l))) return false;
+  if (text.slice(0, top).some((l) => SPINNER_LINE_RE.test(l))) return false;
+  return MANAGE_RE.test(footer[0] ?? '');
+};
+
+/**
+ * A seat and whether it stands at its prompt: `idle` (its own reading is idle), `prompt` (its screen shows the
+ * empty composer, whatever the record or title says), `dialog`, `busy` or `unknown`. The caller that asks is a
+ * sender whose queued row has waited, so `prompt` is the case it must hear about (#65).
+ */
+export const seatPromptReading = (winId) => {
+  const ls = kittyList({ match: `id:${winId}`, fresh: true });
+  if (!ls.ok) return 'unknown';
+  const win = flattenWindows(ls.data).find((w) => w.id === Number(winId));
+  if (win == null) return 'unknown';
+  const proc = claudeProcOf(win);
+  const record = proc != null ? sessionRecordOf(proc) : null;
+  if (record == null) return 'unknown';
+  const { state } = claudeSeatState({ status: record.status, title: win.title, lines: () => readScreen(winId) });
+  if (state === 'idle' || state === 'dialog') return state;
+  return screenAtPrompt(readScreen(winId)) === true ? 'prompt' : (state ?? 'unknown');
+};
+
 // The seat reading of a window for the shell callers: idle, busy, dialog or
 // unknown (not a Claude Code tab, no record, a status this does not know, or
 // the window list could not be read).
