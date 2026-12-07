@@ -17,7 +17,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { proofVerdict, typingVerdict, windowIsBusy, claudeSeatState, PROVEN, REFUSED, DIALOG } from '../lib/typing-proof.mjs';
+import { proofVerdict, typingVerdict, windowIsBusy, claudeSeatState, endingVerdict, ENDING_UNKNOWN, PROVEN, REFUSED, DIALOG } from '../lib/typing-proof.mjs';
 import * as BG from './fixtures/claude-background-screens.mjs';
 
 const CLI = fileURLToPath(new URL('../lib/typing-proof.mjs', import.meta.url));
@@ -415,6 +415,17 @@ test('(b) a spinner in the title keeps a background-looking screen busy', () => 
   // showed none): the spinner wins over the screen.
   assert.equal(busyOn(BG.BACKGROUND_AT_PROMPT, '◐ claude: seat'), true);
   assert.equal(proofVerdict(WIN).kind, REFUSED);
+});
+
+test('the ending check with an unreadable window list is "could not tell", never clear', () => {
+  // /exit and /clear are refused into a seat that is idle only because background work runs. The list is read
+  // first; when it cannot be (kitty down, no match), the verdict must stay ENDING_UNKNOWN: a clear verdict here
+  // would let the command be typed into a turn whose background work it would end (#65, round 2 of #66).
+  seat({ status: 'busy', screen: BG.BACKGROUND_AT_PROMPT });
+  fs.rmSync(titleFile, { force: true });
+  const v = endingVerdict(WIN, '/exit');
+  assert.equal(v.kind, ENDING_UNKNOWN);
+  assert.match(v.reason, /could not tell/);
 });
 
 test('(b) a busy record with its own turn running stays busy and refused', () => {
