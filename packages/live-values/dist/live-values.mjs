@@ -973,6 +973,7 @@ var commandWord = (words) => {
   const { index } = commandStart(words);
   return index < 0 ? "" : words[index].replace(OPENERS_RE, "");
 };
+var maskedCommand = { text: "", lines: new Set, starts: [0] };
 
 // engine/lib/doc-scope.mjs
 var PROJECT_DOC_RE = /^(?:(?:CLAUDE|AGENTS|README)\.md|docs\/.+\.md|(?:\.claude\/)?skills\/[^/]+\/SKILL\.md)$/;

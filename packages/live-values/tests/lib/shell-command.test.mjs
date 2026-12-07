@@ -743,3 +743,54 @@ test("a word shellWordsDetailed does not mark as split is one word to bash", () 
     else assert.equal(count, 1, `bash splits ${word}, which is not marked split`);
   }
 });
+
+// ---------- the quote/comment walk: what is a command at all (#4136) ----------
+// The walk exists because a gate that refuses an `echo` of a command in quotes teaches people to
+// route around it. The damage runs the other way too: anything the walk mistakes for an open string
+// makes a real command invisible, and every gate that uses it allows what it should refuse.
+const CREATE = /\bgh\s+issue\s+create\b/g;
+const atCreate = (command) => shell.atCommandPosition(command, command.indexOf("gh issue create"));
+
+// Measured 2026-12-07. `createsIssue` read the RAW command, so the apostrophe in the body opened a
+// single-quoted span that nothing closed and the create after the heredoc read as "inside a string":
+// the issue-title hook returned at its first line, exit 0, no output, any title allowed. Four issues
+// with a bad title reached GitHub this way.
+test("#4136: an apostrophe in a quoted heredoc body does not hide the command after it", () => {
+  const command = `cat > /tmp/a.md <<'EOF'\nit's here\nEOF\ngh issue create -R owner/repo --title "guard: x y" --body-file /tmp/a.md`;
+  assert.equal(atCreate(command), true);
+  assert.equal(shell.matchesAtCommandPosition(command, CREATE), true);
+});
+
+test("#4136: the same with an unquoted heredoc, and with a double quote left open in the body", () => {
+  const expanded = `cat > /tmp/a.md <<EOF\nit's here\nEOF\ngh issue create --title "infra: x"`;
+  assert.equal(shell.matchesAtCommandPosition(expanded, CREATE), true, "an expanding body is data too");
+  const openDouble = `cat > /tmp/a.md <<'EOF'\nsay "hello\nEOF\ngh issue create --title "infra: x"`;
+  assert.equal(shell.matchesAtCommandPosition(openDouble, CREATE), true, "an unclosed double quote in a body is body");
+});
+
+// The other half of the same rule, unchanged: prose in a body is not a command (#545 row 2).
+test("a command spelled inside a heredoc body is still prose", () => {
+  const command = `cat > /tmp/b.md <<'EOF'\ngh issue create --title "meta: prose"\nEOF\nls`;
+  assert.equal(shell.matchesAtCommandPosition(command, CREATE), false);
+  assert.equal(atCreate(command), false);
+});
+
+// An unclosed heredoc swallows the rest of the command, as the shell would: nothing after it runs.
+test("an unclosed heredoc body masks to the end of the command", () => {
+  const command = `cat > /tmp/a.md <<'EOF'\nbody\ngh issue create --title "infra: x"`;
+  assert.equal(shell.matchesAtCommandPosition(command, CREATE), false);
+});
+
+// Regression: the masking must not blunt the walk itself. A real quoted string still spans lines.
+test("a real single-quoted string still hides what is inside it, across lines", () => {
+  const command = `git commit -m 'a message\nwith gh issue create --title "x" in it'`;
+  assert.equal(shell.matchesAtCommandPosition(command, CREATE), false);
+  assert.equal(atCreate(command), false);
+});
+
+test("an unquoted command and a command after a heredoc are still found", () => {
+  assert.equal(shell.matchesAtCommandPosition('gh issue create --title "infra: x"', CREATE), true);
+  assert.equal(shell.matchesAtCommandPosition("echo gh issue create", CREATE), true, "unquoted echo is indistinguishable, by design");
+  const two = `cat > /tmp/a.md <<'EOF'\nprose\nEOF\ncd /repo && gh issue create --title "infra: x"`;
+  assert.equal(shell.matchesAtCommandPosition(two, CREATE), true);
+});

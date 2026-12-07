@@ -1102,24 +1102,66 @@ export const heredocBodies = (command) => {
 // and backslash escapes, and treats an unquoted `#` as a comment to end of
 // line. Anything it cannot decide it calls "not a command", because the bias of
 // every gate using it is toward allowing.
+//
+// Heredoc bodies are DATA, not code, and the walk has to skip them or an
+// apostrophe inside one opens a string that never closes and hides every
+// command after it: `cat > /tmp/a.md <<'EOF'` with `it's here` in the body made
+// `gh issue create` invisible, so an issue-title gate allowed any title. Four
+// issues with a bad title reached GitHub that way. Mask the body and terminator
+// lines in place — same length, newlines kept — so a caller's character indexes
+// still line up, and walk only what the shell runs.
+let maskedFrom = null;
+let maskedCommand = { text: "", lines: new Set(), starts: [0] };
+const maskHeredocBodies = (command) => {
+  if (command === maskedFrom) return maskedCommand;
+  const lines = command.split("\n");
+  const bodies = scanHeredocs(lines);
+  const maskedLines = new Set();
+  let text = command;
+  if (bodies.length) {
+    const blanked = lines.slice();
+    for (const h of bodies) {
+      // The terminator is part of the construct too, and masking it costs
+      // nothing; an unclosed body (`to` past the end) blanks to the end.
+      for (let i = h.from; i <= Math.min(h.to, blanked.length - 1); i += 1) {
+        blanked[i] = " ".repeat(blanked[i].length);
+        maskedLines.add(i);
+      }
+    }
+    text = blanked.join("\n");
+  }
+  // Line starts, so an index's line is a lookup rather than a second walk.
+  const starts = [0];
+  for (let i = 0; i < text.length; i += 1) if (text[i] === "\n") starts.push(i + 1);
+  maskedFrom = command;
+  maskedCommand = { text, lines: maskedLines, starts };
+  return maskedCommand;
+};
+
 export const atCommandPosition = (command, index) => {
+  const { text, lines: maskedLines, starts } = maskHeredocBodies(String(command ?? ""));
   let single = false;
   let double = false;
   let comment = false;
   for (let i = 0; i < index; i += 1) {
-    const c = command[i];
+    const c = text[i];
     if (comment) {
-      if (c === '\n') comment = false;
+      if (c === "\n") comment = false;
       continue;
     }
-    if (c === '\\' && !single) {
+    if (c === "\\" && !single) {
       i += 1;
       continue;
     }
     if (c === "'" && !double) single = !single;
     else if (c === '"' && !single) double = !double;
-    else if (c === '#' && !single && !double && (i === 0 || /\s/.test(command[i - 1]))) comment = true;
+    else if (c === "#" && !single && !double && (i === 0 || /\s/.test(text[i - 1]))) comment = true;
   }
+  // A match inside a masked body is prose, whatever the walk makes of it: without this a heredoc that
+  // spells out a command would still read as one (the `#545 row 2` shape, now decided here too).
+  let line = 0;
+  while (line + 1 < starts.length && starts[line + 1] <= index) line += 1;
+  if (maskedLines.has(line)) return false;
   return !single && !double && !comment;
 };
 
