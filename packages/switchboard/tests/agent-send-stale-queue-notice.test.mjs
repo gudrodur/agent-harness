@@ -83,6 +83,11 @@ test('a row waited on a seat at its prompt is reported to the sender, exit code 
   assert.match(r.stderr, /has waited [34]\d min/);
   assert.match(r.stderr, /stands at its prompt/);
   assert.match(r.stderr, /--cancel --id/);
+  // The advice must withdraw before it re-sends: --now on its own leaves the old row queued, and the
+  // recipient's UserPromptSubmit drain acks it on the very prompt the typed text submits, so the seat
+  // receives the text twice. The row id is the one the sender has to withdraw.
+  assert.match(r.stderr, new RegExp(`withdraw it first \\(--cancel --id ${id}\\), then send again with --now`));
+  assert.doesNotMatch(r.stderr, /send again with --now, or withdraw/);
 });
 
 test('a seat whose turn really runs is not reported', async () => {

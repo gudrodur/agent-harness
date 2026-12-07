@@ -54,7 +54,9 @@
 // AGENT_SEND_STALE_QUEUE_MIN minutes (default 30) on a seat standing at its
 // prompt: nothing is draining them, which is what a seat that reads busy
 // although its screen shows the prompt leaves behind (#65). The exit code and
-// stdout are unchanged; --cancel --id withdraws the row, --now resends it.
+// stdout are unchanged; --cancel --id <id> withdraws the row, and --now only
+// delivers a fresh send, so a sender withdraws first and only then sends again
+// with --now (otherwise the old row stays queued and the seat gets it twice).
 //
 // A send to role:<name> with no live holder queues for the next claimant and,
 // when AGENT_SEND_NOTICE_ROLE names a role, also leaves that role a short
@@ -591,7 +593,7 @@ const staleQueueNotice = () => {
     }
     if (win == null || !['idle', 'prompt'].includes(seatPromptReading(win))) continue;
     told += 1;
-    process.stderr.write(`agent-send: your row ${row.id} to ${row.to} has waited ${Math.round(row.ageMs / 60_000)} min while that seat stands at its prompt, so nothing is draining it; send again with --now, or withdraw it with --cancel --id ${row.id}\n`);
+    process.stderr.write(`agent-send: your row ${row.id} to ${row.to} has waited ${Math.round(row.ageMs / 60_000)} min while that seat stands at its prompt, so nothing is draining it; withdraw it first (--cancel --id ${row.id}), then send again with --now\n`);
   }
 };
 
