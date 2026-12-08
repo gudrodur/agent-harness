@@ -767,7 +767,9 @@ test("#4136: the same with an unquoted heredoc, and with a double quote left ope
   assert.equal(matchesAtCommandPosition(openDouble, CREATE), true, "an unclosed double quote in a body is body");
 });
 
-// The other half of the same rule, unchanged: prose in a body is not a command (#545 row 2).
+// The other half of the same rule (#545 row 2): prose in a body is no command.
+// Masking decides it for the direct call too, which read a body line as code
+// before, so this is not a no-op against the old engine.
 test("a command spelled inside a heredoc body is still prose", () => {
   const command = `cat > /tmp/b.md <<'EOF'\ngh issue create --title "infra: prose"\nEOF\nls`;
   assert.equal(matchesAtCommandPosition(command, CREATE), false);
@@ -858,4 +860,58 @@ test("a command with no `<<` is not scanned for heredocs", () => {
   const scan = median((text) => atCommandPosition(text, 3));
   const onePass = median((text) => text.includes("<<"));
   assert.ok(scan < onePass * 20 + 0.5, `no-heredoc scan took ${scan.toFixed(3)} ms, ${(scan / onePass).toFixed(0)}x one includes pass`);
+});
+
+// The delimiter's own line can carry code after it. Bash ends the body at
+// `EOF`, then runs `); gh issue create …`; masking the whole terminator line
+// made the create invisible while the pre-fix engine saw it.
+test("code after the delimiter on the terminator line stays code", () => {
+  const command = `b=$(cat <<'EOF'\nhi\nEOF); gh issue create --title "infra: x"`;
+  assert.equal(atCommandPosition(command, command.indexOf("hi")), false, "the body is masked");
+  assert.equal(atCommandPosition(command, command.indexOf("gh issue create")), true);
+  assert.equal(matchesAtCommandPosition(command, CREATE), true);
+  assert.equal(stripHeredocBodies(command), `b=$(cat <<'EOF'\n); gh issue create --title "infra: x"`);
+});
+
+// The `)` form belongs to the substitution the `)` closes, which need not be
+// the innermost context: a plain `(…)` inside `$(…)` and a process substitution
+// (`<(...)`/`>(...)`) both hold commands and close at `)` in bash.
+test("a `)` ends the body inside a `(…)` nested in `$(…)` and inside a process substitution", () => {
+  for (const [head, terminator] of [
+    [`b=$( (cat <<'EOF'`, "EOF) )"],
+    ["echo <(cat <<'EOF'", "EOF)"],
+    ["cat >(cat <<'EOF'", "EOF)"],
+  ]) {
+    const command = `${head}\nhi\n${terminator}\ngh issue create --title "infra: x"`;
+    assert.equal(atCommandPosition(command, command.indexOf("hi")), false, `${head}: body`);
+    assert.equal(matchesAtCommandPosition(command, CREATE), true, head);
+  }
+});
+
+// Only the last pending heredoc on a line may end with `)`; for an earlier one
+// bash does not end the body there, and the command after it never runs (the
+// reviewer's probe is a syntax error). Restricting it keeps a gate from acting
+// on a command bash rejects.
+test("only the last pending heredoc on a line may end with `)`", () => {
+  const bad = `b=$(cat <<'A' <<'B'\n1\nA)\n2\nB)\ngh issue create --title "infra: x"`;
+  assert.equal(matchesAtCommandPosition(bad, CREATE), false, "bash rejects this: `A)` cannot end the first body");
+  assert.equal(stripHeredocBodies(bad), `b=$(cat <<'A' <<'B'`, "the first body runs to the end");
+  const good = `b=$(cat <<'A' <<'B'\n1\nA\n2\nB)\ngh issue create --title "infra: x"`;
+  assert.equal(matchesAtCommandPosition(good, CREATE), true, "the last pending body may end at `B)`");
+  assert.equal(stripHeredocBodies(good), `b=$(cat <<'A' <<'B'\n)\ngh issue create --title "infra: x"`);
+});
+
+// A delimiter is a shell word: `$'…'` is ANSI-C quoting and opens a heredoc,
+// `$"…"` is locale quoting whose quote removal leaves the text, and a `$`
+// inside double quotes stays literal.
+test("an ANSI-C or locale-quoted delimiter opens the heredoc bash opens", () => {
+  const ansi = `cat <<$'EOF'\nit's here\nEOF\ngh issue create --title "infra: x"`;
+  assert.deepEqual(heredocBodies(ansi), [{ head: "cat <<$'EOF'", tag: "EOF", body: "it's here", quoted: true }]);
+  assert.equal(matchesAtCommandPosition(ansi, CREATE), true);
+  const locale = `cat <<$"EOF"\nbody\nEOF\ngh issue create --title "infra: x"`;
+  assert.deepEqual(heredocBodies(locale).map((h) => [h.tag, h.body]), [["EOF", "body"]]);
+  assert.equal(matchesAtCommandPosition(locale, CREATE), true);
+  const literal = `cat <<"$EOF"\nbody\n$EOF\ngh issue create --title "infra: x"`;
+  assert.deepEqual(heredocBodies(literal).map((h) => [h.tag, h.body]), [["$EOF", "body"]]);
+  assert.equal(matchesAtCommandPosition(literal, CREATE), true);
 });
