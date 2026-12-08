@@ -1372,6 +1372,22 @@ var REGISTRY_FILE = "live-values.json";
 var STORE_ENV = "LIVE_VALUES_STORE";
 var rootOf = (metaUrl) => resolveRoot(metaUrl ?? import.meta.url);
 var storePath = (root) => process.env[STORE_ENV] || join2(root, "data", "live-snapshots.json");
+var readStorePath = (root) => {
+  const own = storePath(root);
+  if (process.env[STORE_ENV] || existsSync2(own))
+    return own;
+  try {
+    const common = execFileSync2("git", ["-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5000
+    }).trim();
+    const shared = join2(dirname(common), "data", "live-snapshots.json");
+    if (common && shared !== own && existsSync2(shared))
+      return shared;
+  } catch {}
+  return own;
+};
 var SNAP_SPAN_RE = /^(.*) \(measured (\d{4}-\d{2}-\d{2})\)$/su;
 var dated = (value, iso) => `${value} (measured ${iso.slice(0, 10)})`;
 var DAY_MS = 86400000;
@@ -1528,7 +1544,7 @@ var resolveFileValues = (names, entries, { root, timeoutMs }) => {
   return out;
 };
 var loadStore = (root) => {
-  const p = storePath(root);
+  const p = readStorePath(root);
   if (!existsSync2(p))
     return { entries: null };
   try {

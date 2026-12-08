@@ -80,6 +80,26 @@ export const STORE_ENV = "LIVE_VALUES_STORE";
 // lib/config-root.mjs for the order.
 export const rootOf = (metaUrl) => resolveRoot(metaUrl ?? import.meta.url);
 export const storePath = (root) => process.env[STORE_ENV] || join(root, "data", "live-snapshots.json");
+// The store a CHECK reads. The store is gitignored, so a linked worktree has
+// none of its own: when it is missing there, read the main checkout's (the
+// parent of the shared git dir) rather than judging every span by its date.
+// Writes keep going to storePath, the tree's own.
+const readStorePath = (root) => {
+  const own = storePath(root);
+  if (process.env[STORE_ENV] || existsSync(own)) return own;
+  try {
+    const common = execFileSync("git", ["-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5000,
+    }).trim();
+    const shared = join(dirname(common), "data", "live-snapshots.json");
+    if (common && shared !== own && existsSync(shared)) return shared;
+  } catch {
+    // not a git tree: the own path stays
+  }
+  return own;
+};
 // A snapshot span's text: the value, then its measurement date.
 const SNAP_SPAN_RE = /^(.*) \(measured (\d{4}-\d{2}-\d{2})\)$/su;
 const dated = (value, iso) => `${value} (measured ${iso.slice(0, 10)})`;
@@ -235,7 +255,7 @@ const resolveFileValues = (names, entries, { root, timeoutMs }) => {
 // The store as { entries } when present, { entries: null } when absent (CI),
 // { error } when unreadable.
 const loadStore = (root) => {
-  const p = storePath(root);
+  const p = readStorePath(root);
   if (!existsSync(p)) return { entries: null };
   try {
     return { entries: JSON.parse(readFileSync(p, "utf8")) };
