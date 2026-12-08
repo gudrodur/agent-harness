@@ -118,7 +118,7 @@ const tabEnv = (extraEnv = {}) => isolatedEnv({
         OPENCODE_TAB_DB: path.join(stateDir, 'no-opencode.db'),
         AGENT_SWITCHBOARD_DB: path.join(stateDir, 'switchboard.db'),
         AGENT_MAILBOX_KITTY: path.join(binDir, 'kitty'),
-        // The config root is the fixture dir, never the developer's ~/.claude:
+        // The config root is the fixture dir, never the developer's own config dir:
         // a file found there made the reseat tests pass locally and fail in CI.
         AGENT_CONFIG_HOME: stateDir,
         ...extraEnv,
