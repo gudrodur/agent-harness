@@ -118,6 +118,9 @@ const tabEnv = (extraEnv = {}) => isolatedEnv({
         OPENCODE_TAB_DB: path.join(stateDir, 'no-opencode.db'),
         AGENT_SWITCHBOARD_DB: path.join(stateDir, 'switchboard.db'),
         AGENT_MAILBOX_KITTY: path.join(binDir, 'kitty'),
+        // The config root is the fixture dir, never the developer's ~/.claude:
+        // a file found there made the reseat tests pass locally and fail in CI.
+        AGENT_CONFIG_HOME: stateDir,
         ...extraEnv,
       });
 const tab = async (args, extraEnv = {}) => {
@@ -768,7 +771,7 @@ test('--reseat end to end: the prompt claims then retires, the launcher verifies
   await oldHolder();
   await newSeatTranscript();
   await seatActs();
-  const r = await tab(reseatArgs(), { AGENT_CONFIG_HOME: stateDir });
+  const r = await tab(reseatArgs());
   assert.equal(r.code, 0, r.err);
   const args = await fs.readFile(path.join(stateDir, 'launch-args'), 'utf8');
   assert.match(args, /--claim-role lead --take-over/);
@@ -792,7 +795,7 @@ test('--reseat refuses before launching when the reseat rules file is missing', 
   await fs.rm(rules);
   await fs.rm(path.join(stateDir, 'launch-args'), { force: true });
   try {
-    const r = await tab(reseatArgs(), { AGENT_CONFIG_HOME: stateDir });
+    const r = await tab(reseatArgs());
     assert.equal(r.code, 2, r.err);
     assert.ok(r.err.includes(rules), `the refusal names the missing file: ${r.err}`);
     await assert.rejects(fs.access(path.join(stateDir, 'launch-args')), 'no window was launched');
