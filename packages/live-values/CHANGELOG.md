@@ -24,6 +24,28 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- The quote walk in `engine/lib/shell-command.mjs` (`atCommandPosition`, and every gate
+  that shares it) treats a heredoc body as data: an apostrophe in it no longer opens a
+  single-quoted span that hid every command after the heredoc, the shape that let a
+  `gh issue create` following one reach GitHub past the title gate. Bodies and their
+  delimiter lines are masked in place, keeping length and newlines so a caller's character
+  indexes still line up; a command with no `<<` is not scanned. The terminator is matched as
+  bash matches it: the line is the delimiter exactly (`<<-` strips leading tabs and nothing
+  else); inside a `$(…)`/`<(…)`/`>(…)` body a `)` closes the substitution only while one the
+  opener sits in is still open and only for the last heredoc pending on the line, and any
+  line that starts with the delimiter and whose tail brings the open substitutions back to
+  zero ends the body there (`EOF)`, and also `EOF2)` or `EOF> /dev/null)`, where bash runs
+  `2)` or the redirect first); the body ends at the first `)` that returns the count to zero,
+  so a `(` after it is outer code and may close on a later line (`EOF); (:` with its `)` on
+  the next line is a body end). A `)` that takes the count past zero is bash's syntax error
+  and ends no body (`EOF))`, `EOF) ) )`), while code after the delimiter on the terminator
+  line (`EOF); …`) stays code and is read as code: it closes the substitution and the quote
+  the opener line left open, and a heredoc it opens (`A); cat <<'B'`) is found before the
+  next line, so a later heredoc gets the right closer count.
+  `<<$'EOF'` (ANSI-C) and `<<$"EOF"` (locale
+  quoting) read as bash reads them, and `stripHeredocBodies` keeps the tail after the
+  delimiter. A heredoc inside a backtick substitution is still not masked (a known gap,
+  gudrodur/agent-harness#119). The bundle in `dist/` is rebuilt.
 - `splitSegments` reads a quote or a backslash inside a `#` comment as a character, as bash
   does (#73): `true # 'x` followed by more lines was one segment up to the next quote, which
   hid the lines between from every gate. The bundle in `dist/` is rebuilt.

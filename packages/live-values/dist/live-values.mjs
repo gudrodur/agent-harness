@@ -49,6 +49,53 @@ import { join, relative, resolve } from "node:path";
 // engine/lib/shell-command.mjs
 var WORD_END = /[\s;&|()<>]/;
 var isCommandContext = (t) => t === "top" || t === "sub" || t === "paren";
+var ANSI_C_ESCAPES = { a: "\x07", b: "\b", e: "\x1B", E: "\x1B", f: "\f", n: `
+`, r: "\r", t: "\t", v: "\v", "\\": "\\", "'": "'", '"': '"', "?": "?" };
+var readAnsiC = (line, from) => {
+  let text = "";
+  let i = from;
+  while (i < line.length) {
+    const c = line[i];
+    if (c === "'")
+      return { text, end: i + 1 };
+    if (c !== "\\") {
+      text += c;
+      i++;
+      continue;
+    }
+    const e = line[i + 1];
+    if (e === undefined)
+      return null;
+    if (e in ANSI_C_ESCAPES) {
+      text += ANSI_C_ESCAPES[e];
+      i += 2;
+    } else if (e === "x") {
+      const hex = /^[0-9A-Fa-f]{1,2}/.exec(line.slice(i + 2, i + 4));
+      if (!hex)
+        return null;
+      text += String.fromCharCode(parseInt(hex[0], 16));
+      i += 2 + hex[0].length;
+    } else if (/[0-7]/.test(e)) {
+      const oct = /^[0-7]{1,3}/.exec(line.slice(i + 1, i + 4));
+      text += String.fromCharCode(parseInt(oct[0], 8) & 255);
+      i += 1 + oct[0].length;
+    } else if (e === "u" || e === "U") {
+      const width = e === "u" ? 4 : 8;
+      const hex = line.slice(i + 2, i + 2 + width);
+      if (hex.length !== width || !/^[0-9A-Fa-f]+$/.test(hex))
+        return null;
+      text += String.fromCodePoint(parseInt(hex, 16));
+      i += 2 + width;
+    } else if (e === "c" && i + 2 < line.length) {
+      text += String.fromCharCode(line.charCodeAt(i + 2) & 31);
+      i += 3;
+    } else {
+      text += `\\${e}`;
+      i += 2;
+    }
+  }
+  return null;
+};
 var readDelimiter = (line, i) => {
   let tag = "";
   let quoted = false;
@@ -75,13 +122,22 @@ var readDelimiter = (line, i) => {
         return null;
       quoted = true;
       i = j + 1;
+    } else if (c === "$" && line[i + 1] === "'") {
+      const ansi = readAnsiC(line, i + 2);
+      if (!ansi)
+        return null;
+      tag += ansi.text;
+      quoted = true;
+      i = ansi.end;
+    } else if (c === "$" && line[i + 1] === '"') {
+      i++;
     } else if (c === "\\") {
       if (i + 1 >= line.length)
         return null;
       tag += line[i + 1];
       quoted = true;
       i += 2;
-    } else if (c === "`" || c === "$" && (line[i + 1] === "(" || line[i + 1] === "{" || line[i + 1] === "'")) {
+    } else if (c === "`" || c === "$" && (line[i + 1] === "(" || line[i + 1] === "{")) {
       return null;
     } else if (WORD_END.test(c)) {
       break;
@@ -219,19 +275,26 @@ var scanLine = (line, stack, found, firstStartsWord) => {
       if (ctx.cases === 0 && (ctx.t === "sub" || ctx.t === "paren"))
         stack.pop();
       j++;
+    } else if ((c === "<" || c === ">") && line[j + 1] === "(") {
+      stack.push({ t: "sub", cases: 0, proc: true });
+      j += 2;
     } else if (c === "<" && line[j + 1] === "<") {
       if (line[j + 2] === "<") {
         j += 3;
         continue;
       }
       let k = j + 2;
-      if (line[k] === "-")
+      let strip = false;
+      if (line[k] === "-") {
+        strip = true;
         k++;
+      }
       while (line[k] === " " || line[k] === "\t")
         k++;
       const d = readDelimiter(line, k);
       if (d) {
-        found.push({ head: line, tag: d.tag, quoted: d.quoted });
+        const subs = stack.filter((ctx2) => ctx2.t === "sub");
+        found.push({ head: line, tag: d.tag, quoted: d.quoted, strip, subs });
         j = d.end;
       } else
         j += 2;
@@ -249,30 +312,117 @@ var scanLine = (line, stack, found, firstStartsWord) => {
     nextStartsWord: !continued || n < 2 || WORD_END.test(line[n - 2])
   };
 };
+var tailCloses = (text, from, closers, enclosing) => {
+  let balance = closers;
+  let closed = false;
+  let quote = "";
+  for (let k = from;k < text.length; k++) {
+    const c = text[k];
+    if (quote === '"') {
+      if (c === "\\")
+        k++;
+      else if (c === '"')
+        quote = "";
+      continue;
+    }
+    if (quote) {
+      if (quote === "ansi" && c === "\\")
+        k++;
+      else if (c === "'")
+        quote = "";
+      continue;
+    }
+    if (c === "\\") {
+      k++;
+      continue;
+    }
+    if (c === "'") {
+      quote = "'";
+      continue;
+    }
+    if (c === "$" && text[k + 1] === "'") {
+      quote = "ansi";
+      k++;
+      continue;
+    }
+    if (c === '"') {
+      quote = '"';
+      continue;
+    }
+    if (c === "#" && (k === from || /[\s;&|()<>]/.test(text[k - 1])))
+      break;
+    if (c === "(") {
+      balance++;
+      continue;
+    }
+    if (c !== ")")
+      continue;
+    balance--;
+    if (balance === 0)
+      closed = true;
+    if (balance < 0) {
+      return enclosing !== "top";
+    }
+  }
+  return closed;
+};
+var endsBody = (line, h) => {
+  const tabs = h.strip ? /^\t*/.exec(line)[0].length : 0;
+  const text = line.slice(tabs);
+  if (text === h.tag)
+    return line.length;
+  if (!h.paren || !text.startsWith(h.tag))
+    return -1;
+  if (!tailCloses(text, h.tag.length, h.closers ?? 1, h.enclosing))
+    return -1;
+  return tabs + h.tag.length;
+};
+var scanCount = 0;
 var scanHeredocs = (lines) => {
+  scanCount += 1;
   const out = [];
   const stack = [{ t: "top", cases: 0 }];
   const found = [];
   let startsWord = true;
   let i = 0;
-  while (i < lines.length) {
-    const { ends, nextStartsWord } = scanLine(lines[i], stack, found, startsWord);
-    startsWord = nextStartsWord;
-    i++;
-    if (!ends || found.length === 0)
-      continue;
-    for (const h of found) {
+  const readLine = (text, firstStartsWord, isTail) => {
+    const { ends, nextStartsWord } = scanLine(text, stack, found, firstStartsWord);
+    if (found.length === 0 || !ends && !isTail)
+      return nextStartsWord;
+    const opened = found.splice(0, found.length);
+    let next = nextStartsWord;
+    for (let at = 0;at < opened.length; at++) {
+      const h = opened[at];
+      const subs = h.subs.filter((c) => stack.includes(c));
+      h.paren = at === opened.length - 1 && subs.length > 0;
+      h.closers = h.paren && !stack.some((c) => c.cases > 0) ? stack.filter((c) => c.t === "sub" || c.t === "paren").length : null;
+      h.enclosing = stack.filter((c) => c.t !== "sub" && c.t !== "paren").at(-1)?.t ?? "top";
       const from = i;
-      while (i < lines.length && lines[i].trim() !== h.tag)
+      let end = -1;
+      while (i < lines.length) {
+        end = endsBody(lines[i], h);
+        if (end >= 0)
+          break;
         i++;
-      out.push({ head: h.head, tag: h.tag, quoted: h.quoted, from, to: i });
+      }
+      const tail = end >= 0 ? lines[i].slice(end) : "";
+      out.push({ head: h.head, tag: h.tag, quoted: h.quoted, from, to: i, tail });
       if (i < lines.length)
         i++;
+      if (tail)
+        next = readLine(tail, true, true);
+      else
+        next = true;
     }
-    found.length = 0;
+    return next;
+  };
+  while (i < lines.length) {
+    const text = lines[i];
+    i++;
+    startsWord = readLine(text, startsWord, false);
   }
   for (const h of found)
-    out.push({ head: h.head, tag: h.tag, quoted: h.quoted, from: lines.length, to: lines.length });
+    out.push({ head: h.head, tag: h.tag, quoted: h.quoted, from: lines.length, to: lines.length, tail: "" });
   return out;
 };
 var stripQuoted = (text) => String(text ?? "").replace(/(?<=[=\s([{;&|<>$`'"]|^)'(?:[^'\\]|\\.)*'|(?<=[=\s([{;&|<>$`'"]|^)"(?:[^"\\]|\\.)*"/gs, " ");
@@ -310,7 +460,7 @@ var splitSegmentsDetailed = (command) => {
     for (const h of scanHeredocs(lines)) {
       if (h.from >= lines.length)
         continue;
-      const end = h.to < lines.length ? starts[h.to] + lines[h.to].length : text.length;
+      const end = h.to < lines.length ? starts[h.to] + lines[h.to].length - h.tail.length : text.length;
       literal.push([starts[h.from], end]);
     }
   }
@@ -973,6 +1123,7 @@ var commandWord = (words) => {
   const { index } = commandStart(words);
   return index < 0 ? "" : words[index].replace(OPENERS_RE, "");
 };
+var maskedCommand = { text: "", lines: new Map, starts: [0] };
 
 // engine/lib/doc-scope.mjs
 var PROJECT_DOC_RE = /^(?:(?:CLAUDE|AGENTS|README)\.md|docs\/.+\.md|(?:\.claude\/)?skills\/[^/]+\/SKILL\.md)$/;

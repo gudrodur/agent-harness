@@ -11,11 +11,15 @@
 
 // Heredocs, read the way bash reads them. An opener counts only where bash
 // sees one: outside quotes, comments, `${…}` and arithmetic (`$((a<<b))`,
-// `$[a<<b]` and the subscript in `a[1<<2]=3` shift), and inside `$(…)` and
-// `(…)`, which hold commands again
-// (`git commit -m "$(cat <<'EOF'` opens one). A `<<<` herestring opens none,
-// and neither does a backtick span: bash takes it whole, quotes and all, up to
-// the next backtick, so a heredoc in it never reaches past it.
+// `$[a<<b]` and the subscript in `a[1<<2]=3` shift), and inside `$(…)`, `(…)`,
+// `<(…)` and `>(…)`, which hold commands again
+// (`git commit -m "$(cat <<'EOF'` opens one). A `<<<` herestring opens none.
+// A backtick substitution is taken whole, to the next backtick, and no heredoc
+// inside one is found: bash extracts the backtick text first and re-reads it as
+// commands, so `b=` and a backtick around `cat <<'EOF'`, a body of `it's here`
+// and the delimiter do open a heredoc whose body bash runs. This reader misses
+// it, so an apostrophe in that body still opens a span in the quote walk and
+// hides the commands after the heredoc: a known gap (gudrodur/agent-harness#119), not a decision.
 // The delimiter is the shell word after `<<` or `<<-`, quote-removed:
 // `<<'EOF'`, `<<"EOF"`, `<<\EOF`, `<<E"OF"` and `<<'EOF bar'` each end at the
 // line holding that word, and any quoting in it leaves the body unexpanded.
@@ -24,10 +28,23 @@
 //
 // A body is text the gates do not judge, so an opener read where bash sees
 // none would hide every command after it. Each doubt therefore reads as no
-// opener, and a terminator is matched trimmed, so a body never runs past the
-// line bash ends it on. So every `name[` at a word start is read as a
-// subscript, though bash reads one only in an assignment: after `declare`, or
-// as a plain argument, its heredoc stays visible to the gates.
+// opener, and a terminator is matched the way bash matches it: the line is the
+// delimiter exactly, or, for `<<-`, the delimiter with its leading tabs
+// stripped; inside a `$(…)`, `<(…)` or `>(…)` still open after the opener's
+// line, it is a line that STARTS with the delimiter and whose tail, read as
+// code, brings the open substitutions back to zero — `EOF)`, and also `EOF2)`
+// or `EOF> /dev/null)`, where bash warns, runs `2)` or the redirect, and goes
+// on — and only the last heredoc pending on a line may end that way. The first
+// `)` that returns the count to zero ends the body; a `(` after it is outer
+// code that may close on a later line, and so decides nothing here. A `)` that
+// takes the count past zero is bash's syntax error (`EOF))` at depth one), so
+// the line ends no body there. What follows the delimiter on the terminator
+// line is code bash runs, so it is not masked, and it is read as code again: it
+// closes the substitution and the quote the opener line left open, and a
+// heredoc it opens (`A); cat <<'B'`) is read before the next line. Every `name[` at a
+// word start is read as a subscript, though bash reads one only in an
+// assignment: after `declare`, or as a plain argument, its heredoc stays visible
+// to the gates.
 //
 // Linear in the command: each character outside a body is looked at once,
 // each body line once.
@@ -38,9 +55,58 @@ const WORD_END = /[\s;&|()<>]/;
 // ends the command line.
 const isCommandContext = (t) => t === 'top' || t === 'sub' || t === 'paren';
 
+// The characters of an ANSI-C quoted `$'…'` word, with its escapes decoded as
+// bash decodes them, and the index past the closing quote; null when it never
+// closes. Only the escapes a delimiter word can carry are decoded; an unknown
+// escape keeps its backslash, as bash keeps it.
+const ANSI_C_ESCAPES = { a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '\\': '\\', "'": "'", '"': '"', '?': '?' };
+const readAnsiC = (line, from) => {
+  let text = '';
+  let i = from;
+  while (i < line.length) {
+    const c = line[i];
+    if (c === "'") return { text, end: i + 1 };
+    if (c !== '\\') {
+      text += c;
+      i++;
+      continue;
+    }
+    const e = line[i + 1];
+    if (e === undefined) return null;
+    if (e in ANSI_C_ESCAPES) {
+      text += ANSI_C_ESCAPES[e];
+      i += 2;
+    } else if (e === 'x') {
+      const hex = /^[0-9A-Fa-f]{1,2}/.exec(line.slice(i + 2, i + 4));
+      if (!hex) return null;
+      text += String.fromCharCode(parseInt(hex[0], 16));
+      i += 2 + hex[0].length;
+    } else if (/[0-7]/.test(e)) {
+      const oct = /^[0-7]{1,3}/.exec(line.slice(i + 1, i + 4));
+      text += String.fromCharCode(parseInt(oct[0], 8) & 0xff);
+      i += 1 + oct[0].length;
+    } else if (e === 'u' || e === 'U') {
+      const width = e === 'u' ? 4 : 8;
+      const hex = line.slice(i + 2, i + 2 + width);
+      if (hex.length !== width || !/^[0-9A-Fa-f]+$/.test(hex)) return null;
+      text += String.fromCodePoint(parseInt(hex, 16));
+      i += 2 + width;
+    } else if (e === 'c' && i + 2 < line.length) {
+      text += String.fromCharCode(line.charCodeAt(i + 2) & 0x1f);
+      i += 3;
+    } else {
+      text += `\\${e}`;
+      i += 2;
+    }
+  }
+  return null;
+};
+
 // The delimiter word of a heredoc, read from `line[i]` past `<<`/`<<-` and
 // blanks: { tag, quoted, end }, or null when no word bash would take whole
-// starts there (none, a quote left open, or an expansion inside it).
+// starts there (none, a quote left open, or an expansion inside it). `$'…'` is
+// ANSI-C quoting and `$"…"` locale quoting, as bash reads them; a `$` inside
+// double quotes stays literal (`<<"$EOF"` ends at `$EOF`).
 const readDelimiter = (line, i) => {
   let tag = '';
   let quoted = false;
@@ -63,12 +129,21 @@ const readDelimiter = (line, i) => {
       if (j >= line.length) return null;
       quoted = true;
       i = j + 1;
+    } else if (c === '$' && line[i + 1] === "'") {
+      const ansi = readAnsiC(line, i + 2);
+      if (!ansi) return null;
+      tag += ansi.text;
+      quoted = true;
+      i = ansi.end;
+    } else if (c === '$' && line[i + 1] === '"') {
+      // Locale quoting: quote removal leaves the text, without the `$`.
+      i++;
     } else if (c === '\\') {
       if (i + 1 >= line.length) return null;
       tag += line[i + 1];
       quoted = true;
       i += 2;
-    } else if (c === '`' || (c === '$' && (line[i + 1] === '(' || line[i + 1] === '{' || line[i + 1] === "'"))) {
+    } else if (c === '`' || (c === '$' && (line[i + 1] === '(' || line[i + 1] === '{'))) {
       return null;
     } else if (WORD_END.test(c)) {
       break;
@@ -213,17 +288,28 @@ const scanLine = (line, stack, found, firstStartsWord) => {
     } else if (c === ')') {
       if (ctx.cases === 0 && (ctx.t === 'sub' || ctx.t === 'paren')) stack.pop();
       j++;
+    } else if ((c === '<' || c === '>') && line[j + 1] === '(') {
+      // A process substitution holds commands and closes at `)`, as `$(` does.
+      stack.push({ t: 'sub', cases: 0, proc: true });
+      j += 2;
     } else if (c === '<' && line[j + 1] === '<') {
       if (line[j + 2] === '<') {
         j += 3;
         continue;
       }
       let k = j + 2;
-      if (line[k] === '-') k++;
+      let strip = false;
+      if (line[k] === '-') {
+        strip = true;
+        k++;
+      }
       while (line[k] === ' ' || line[k] === '\t') k++;
       const d = readDelimiter(line, k);
       if (d) {
-        found.push({ head: line, tag: d.tag, quoted: d.quoted });
+        // The substitutions the opener sits in, if any: bash ends that body at
+        // the delimiter before the `)` that closes one of them (see endsBody).
+        const subs = stack.filter((ctx) => ctx.t === 'sub');
+        found.push({ head: line, tag: d.tag, quoted: d.quoted, strip, subs });
         j = d.end;
       } else j += 2;
     } else if (keywordAt(line, j, 'case', wordStart(j))) {
@@ -240,43 +326,177 @@ const scanLine = (line, stack, found, firstStartsWord) => {
   };
 };
 
-// Every heredoc in the command, in order: { head, tag, quoted, from, to },
-// where `head` is the line holding the opener and lines [from, to) are its
-// body; `to` is the terminator's index, or the line count when it is unclosed.
-// An opener whose command line never ends (a quote left open) has no body.
+// Does the rest of a terminator line, past the delimiter at `from`, end the
+// substitution the opener sits in? `closers` of them are still open. bash reads
+// that text as code in the enclosing context: a `)` it reads closes one, a `(`
+// opens one, and a `)` inside a quoted span or after a `#` comment is text, so
+// bash never closes the substitution on that line. The body ends at the FIRST
+// `)` that brings the count of open substitutions back to zero. A `(` after it
+// is outer code that may close on a later line, so it decides nothing here: the
+// line ends the body whatever that later line makes of it (`EOF); (:` with its
+// `)` on the next line is a body end, and so is `EOF); echo $(true`). A `)`
+// that takes the count past zero is bash's syntax error (`EOF))` at depth one,
+// `EOF) ) )` at depth two) and ends no body — unless the enclosing context is
+// no command context, where the extra `)` is text (`b="$(cat <<EOF` …
+// `EOF))"` is one word and runs). A `)` right after an `&` (`EOF &)`) and an
+// empty subshell (`EOF) && (` with its `)` on the next line) are syntax errors
+// in bash too; the tail is kept as code there, the allow-biased side.
+const tailCloses = (text, from, closers, enclosing) => {
+  let balance = closers;
+  let closed = false;
+  let quote = '';
+  for (let k = from; k < text.length; k++) {
+    const c = text[k];
+    if (quote === '"') {
+      if (c === '\\') k++;
+      else if (c === '"') quote = '';
+      continue;
+    }
+    if (quote) {
+      if (quote === 'ansi' && c === '\\') k++;
+      else if (c === "'") quote = '';
+      continue;
+    }
+    if (c === '\\') {
+      k++;
+      continue;
+    }
+    if (c === "'") {
+      quote = "'";
+      continue;
+    }
+    if (c === '$' && text[k + 1] === "'") {
+      quote = 'ansi';
+      k++;
+      continue;
+    }
+    if (c === '"') {
+      quote = '"';
+      continue;
+    }
+    // A `#` at a word start opens a comment to the end of the line: no `)` follows.
+    if (c === '#' && (k === from || /[\s;&|()<>]/.test(text[k - 1]))) break;
+    if (c === '(') {
+      balance++;
+      continue;
+    }
+    if (c !== ')') continue;
+    balance--;
+    if (balance === 0) closed = true;
+    if (balance < 0) {
+      // Past the close: outside a command context the rest of the line is text
+      // and the substitutions did close; in one, bash has a syntax error there.
+      return enclosing !== 'top';
+    }
+  }
+  return closed;
+};
+
+// Where `line` ends heredoc `h`'s body, as bash reads it: the index past the
+// delimiter, or -1 when the line does not end it. The line is the delimiter
+// exactly; `<<-` strips its leading tabs and nothing else, so a body line
+// indented with spaces (a markdown code block, say) never ends it. Inside a
+// `$(…)`, `<(…)` or `>(…)` still open after the opener's line bash is reading
+// code again, so the body ends at any line that starts with the delimiter when
+// the tail brings the open substitutions back to zero (`b=$(cat <<'EOF'` …
+// `EOF)`, and also `EOF2)` or `EOF> /dev/null)`). The index stops at the
+// delimiter, so the caller keeps the code between it and the `)`, and the `)`
+// itself, as code.
+const endsBody = (line, h) => {
+  const tabs = h.strip ? /^\t*/.exec(line)[0].length : 0;
+  const text = line.slice(tabs);
+  if (text === h.tag) return line.length;
+  if (!h.paren || !text.startsWith(h.tag)) return -1;
+  // Unknown closers (an enclosing `case` may take a `)` for a pattern): one
+  // open substitution is assumed, so the first `)` the shell reads decides.
+  if (!tailCloses(text, h.tag.length, h.closers ?? 1, h.enclosing)) return -1;
+  return tabs + h.tag.length;
+};
+
+// How many heredoc scans have run, so the no-`<<` fast path can be asserted by
+// the work it skips rather than by a wall-clock comparison.
+let scanCount = 0;
+export const heredocScanCount = () => scanCount;
+
+// Every heredoc in the command, in order: { head, tag, quoted, from, to, tail },
+// where `head` is the line holding the opener, lines [from, to) are its body,
+// `to` is the terminator's index (or the line count when it is unclosed) and
+// `tail` is what follows the delimiter on the terminator line, if any — code
+// bash runs after the body (`EOF); …`). An opener whose command line never ends
+// (a quote left open) has no body.
 const scanHeredocs = (lines) => {
+  scanCount += 1;
   const out = [];
   const stack = [{ t: 'top', cases: 0 }];
   const found = [];
   let startsWord = true;
   let i = 0;
-  while (i < lines.length) {
-    const { ends, nextStartsWord } = scanLine(lines[i], stack, found, startsWord);
-    startsWord = nextStartsWord;
-    i++;
-    if (!ends || found.length === 0) continue;
-    for (const h of found) {
+
+  // Read one line of code and every heredoc it opens. `i` is already the line
+  // after it, where the first body starts. `isTail` marks the kept tail of a
+  // terminator line: it is code the shell reads again, so any heredoc it holds
+  // is read now even when the tail leaves a quote open (`); echo 'multi`).
+  const readLine = (text, firstStartsWord, isTail) => {
+    const { ends, nextStartsWord } = scanLine(text, stack, found, firstStartsWord);
+    if (found.length === 0 || (!ends && !isTail)) return nextStartsWord;
+    const opened = found.splice(0, found.length);
+    let next = nextStartsWord;
+    for (let at = 0; at < opened.length; at++) {
+      const h = opened[at];
+      // Bash's `)` form belongs to the last heredoc pending on the line; for an
+      // earlier one `A)` does not end the body, the body runs to the end and the
+      // command after it is a syntax error. It also holds only while a
+      // substitution the opener sits in is still open after the opener's line;
+      // one that closed there reads its body after the outer line.
+      const subs = h.subs.filter((c) => stack.includes(c));
+      h.paren = at === opened.length - 1 && subs.length > 0;
+      // How many `)` the terminator line's tail must close, and the context the
+      // text past the last one is read in (see endsBody). An enclosing `case`
+      // leaves the count unknown: a `)` may end a pattern there instead.
+      h.closers = h.paren && !stack.some((c) => c.cases > 0)
+        ? stack.filter((c) => c.t === 'sub' || c.t === 'paren').length
+        : null;
+      h.enclosing = stack.filter((c) => c.t !== 'sub' && c.t !== 'paren').at(-1)?.t ?? 'top';
       const from = i;
-      while (i < lines.length && lines[i].trim() !== h.tag) i++;
-      out.push({ head: h.head, tag: h.tag, quoted: h.quoted, from, to: i });
+      let end = -1;
+      while (i < lines.length) {
+        end = endsBody(lines[i], h);
+        if (end >= 0) break;
+        i++;
+      }
+      const tail = end >= 0 ? lines[i].slice(end) : '';
+      out.push({ head: h.head, tag: h.tag, quoted: h.quoted, from, to: i, tail });
       if (i < lines.length) i++;
+      // The kept tail is code again: scan it so the substitutions it closes
+      // leave the stack, a quote it opens carries into the next line, and a
+      // heredoc it opens (`A); cat <<'B'`) is read before the next line.
+      if (tail) next = readLine(tail, true, true);
+      else next = true;
     }
-    found.length = 0;
+    return next;
+  };
+
+  while (i < lines.length) {
+    const text = lines[i];
+    i++;
+    startsWord = readLine(text, startsWord, false);
   }
-  for (const h of found) out.push({ head: h.head, tag: h.tag, quoted: h.quoted, from: lines.length, to: lines.length });
+  for (const h of found) out.push({ head: h.head, tag: h.tag, quoted: h.quoted, from: lines.length, to: lines.length, tail: '' });
   return out;
 };
 
-// Drop heredoc bodies and their terminator lines. Head lines are kept verbatim
-// so the redirect target (`cat > <target> <<EOF`) is still judged; a
-// herestring's word stays on its line (the quote strip below handles its
-// prose).
+// Drop heredoc bodies and their delimiter lines. Head lines are kept verbatim
+// so the redirect target (`cat > <target> <<EOF`) is still judged; what follows
+// the delimiter on the terminator line is code bash runs (`EOF); …`), so it is
+// kept as its own line. A herestring's word stays on its line (the quote strip
+// below handles its prose).
 export const stripHeredocBodies = (command) => {
   const lines = String(command ?? '').split('\n');
   const kept = [];
   let at = 0;
   for (const h of scanHeredocs(lines)) {
     for (; at < h.from; at++) kept.push(lines[at]);
+    if (h.tail) kept.push(h.tail);
     at = Math.min(lines.length, h.to + 1);
   }
   for (; at < lines.length; at++) kept.push(lines[at]);
@@ -337,7 +557,8 @@ export const splitSegmentsDetailed = (command) => {
   // quote character: a heredoc body with its terminator, and a quote glued to a word
   // (`a"$'\'"`, `a'x$'`), which bash opens but this splitter does not. Reading escapes
   // there would fold the next command into the span. `literalEnd` is the last index of
-  // the literal stretch being read. In a `#` comment no quote opens at all (#73, below).
+  // the literal stretch being read. In a `#` comment no quote opens at all
+  // (#73, below).
   // A comment is one bash sees (commentSpans): a `#` after an escaped blank (`a\ #x`), in
   // `${…}` or `$((…))`, or after a removed backslash-newline is a character, and `$'` after
   // it is ANSI-C quoting again. A comment in backticks ends at the closing backtick.
@@ -348,11 +569,14 @@ export const splitSegmentsDetailed = (command) => {
     for (let k = 0, at = 0; k < lines.length; at += lines[k].length + 1, k++) starts.push(at);
     for (const h of scanHeredocs(lines)) {
       if (h.from >= lines.length) continue;
-      const end = h.to < lines.length ? starts[h.to] + lines[h.to].length : text.length;
+      // The span ends where the delimiter does: the kept tail after it is code
+      // bash runs again (`A); cat <<'B'`), so its quotes must be read.
+      const end = h.to < lines.length ? starts[h.to] + lines[h.to].length - h.tail.length : text.length;
       literal.push([starts[h.from], end]);
     }
   }
-  // Inside a comment a quote or a backslash is a character up to the comment's end (#73): bash
+  // Inside a comment a quote or a backslash is a character up to the comment's end
+  // (#73): bash
   // opens no quote there, so one read as an opener hid every line up to the next quote character.
   const comments = commentSpans(text).sort((a, b) => a[0] - b[0]);
   for (const [from, to] of comments) literal.push([from, to - 1]);
@@ -1102,12 +1326,61 @@ export const heredocBodies = (command) => {
 // and backslash escapes, and treats an unquoted `#` as a comment to end of
 // line. Anything it cannot decide it calls "not a command", because the bias of
 // every gate using it is toward allowing.
+//
+// Heredoc bodies are DATA, not code, and the walk has to skip them or an
+// apostrophe inside one opens a string that never closes and hides every
+// command after it: `cat > /tmp/a.md <<'EOF'` with `it's here` in the body made
+// `gh issue create` invisible, so the issue-title gate allowed any title
+// (#4136, the shape of #4115,
+// #4118 and #4119). Mask the body and terminator
+// lines in place — same length, newlines kept — so a caller's character
+// indexes still line up, and walk only what the shell runs.
+let maskedFrom = null;
+let maskedCommand = { text: '', lines: new Map(), starts: [0] };
+const maskHeredocBodies = (command) => {
+  if (command === maskedFrom) return maskedCommand;
+  const lines = command.split('\n');
+  const bodies = scanHeredocs(lines);
+  // Line index -> how many characters at its start are masked. A whole body
+  // line is masked; on the terminator line only the delimiter is, so code bash
+  // runs after it (`EOF); gh issue create`) stays live.
+  const maskedLines = new Map();
+  let text = command;
+  if (bodies.length) {
+    const blanked = lines.slice();
+    const maskLine = (index, length) => {
+      blanked[index] = ' '.repeat(length) + blanked[index].slice(length);
+      maskedLines.set(index, Math.max(maskedLines.get(index) ?? 0, length));
+    };
+    for (const h of bodies) {
+      // An unclosed body (`to` past the end) masks to the end.
+      for (let i = h.from; i < Math.min(h.to, blanked.length); i += 1) {
+        maskLine(i, blanked[i].length);
+      }
+      if (h.to < blanked.length) maskLine(h.to, blanked[h.to].length - h.tail.length);
+    }
+    text = blanked.join('\n');
+  }
+  // Line starts, one per line, so an index's line is a walk over the lines
+  // rather than a second walk over their characters.
+  const starts = [0];
+  for (let i = 0; i < text.length; i += 1) if (text[i] === '\n') starts.push(i + 1);
+  maskedFrom = command;
+  maskedCommand = { text, lines: maskedLines, starts };
+  return maskedCommand;
+};
+
 export const atCommandPosition = (command, index) => {
+  const source = String(command ?? '');
+  // No `<<` means no heredoc: skip the split, the scan and the line table, and
+  // pay only the one native pass `includes` is (the `#2910` shape).
+  const masked = source.includes('<<') ? maskHeredocBodies(source) : null;
+  const text = masked ? masked.text : source;
   let single = false;
   let double = false;
   let comment = false;
   for (let i = 0; i < index; i += 1) {
-    const c = command[i];
+    const c = text[i];
     if (comment) {
       if (c === '\n') comment = false;
       continue;
@@ -1118,8 +1391,18 @@ export const atCommandPosition = (command, index) => {
     }
     if (c === "'" && !double) single = !single;
     else if (c === '"' && !single) double = !double;
-    else if (c === '#' && !single && !double && (i === 0 || /\s/.test(command[i - 1]))) comment = true;
+    else if (c === '#' && !single && !double && (i === 0 || /\s/.test(text[i - 1]))) comment = true;
   }
+  if (!masked) return !single && !double && !comment;
+  // A match inside a masked body is prose, whatever the walk makes of it: without this a heredoc that
+  // spells out a command would still read as one (the `#545 row 2`
+  // shape, now decided here too).
+  let line = 0;
+  while (line + 1 < masked.starts.length && masked.starts[line + 1] <= index) line += 1;
+  // Only the masked prefix of a line is prose; what follows the delimiter on a
+  // terminator line is code, at its own index.
+  const blank = masked.lines.get(line);
+  if (blank !== undefined && index - masked.starts[line] < blank) return false;
   return !single && !double && !comment;
 };
 
