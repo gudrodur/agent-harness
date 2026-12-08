@@ -47,7 +47,7 @@ All notable changes to this project are documented here. The format follows
   delimiter. A heredoc inside a backtick substitution is still not masked (a known gap,
   gudrodur/agent-harness#119). The bundle in `dist/` is rebuilt.
 - `splitSegments` reads a quote or a backslash inside a `#` comment as a character, as bash
-  does (gudrodur/agent-config#73): `true # 'x` followed by more lines was one segment up to the next quote, which
+  does (#73): `true # 'x` followed by more lines was one segment up to the next quote, which
   hid the lines between from every gate. The bundle in `dist/` is rebuilt.
 - `checkLocal` no longer misses a redirect that follows an escaped quote: `echo \' > /tmp \'`
   returned `ok: true` because `\'` opened a quote span that hid the real `> /tmp`. The write
@@ -79,17 +79,17 @@ All notable changes to this project are documented here. The format follows
   only after bash's own blanks and operators. The second `$` of `$$` opens no `$'...'`, so a quote
   after the pid parameter hides no flag after it. Known limits: `splitSegments` does not
   join, so an operator split by a backslash-newline gives different segments, and a lone
-  backslash at the very end of the text is kept. (gudrodur/agent-config#57)
+  backslash at the very end of the text is kept. (#57)
 - A `word` or `int` query whose earlier pipeline stage died is could-not-check, even with
   stderr silenced: `grep -oP … 2>/dev/null | wc -w` no longer reads
   0. Only exit 2 or more on an earlier stage counts, and 141 (SIGPIPE from `head -1`) is
   excluded; exit 1 never counts (no-match `grep`, `git grep`, `jq -e`, a loop whose last
   test was false), and a compound stage is not labelled by its closing keyword. `runCommand` takes `deadStages`. Documented in `docs/grammar.md`
-  and the README; snapshot-path and `runCommand` unit tests added. (gudrodur/agent-config#51)
+  and the README; snapshot-path and `runCommand` unit tests added. (#51)
 - A `word` or `int` query that writes to stderr is `QUERY_FAILED` (could not check), not a
   value. A pipeline reports only its last stage's status, so `grep -oP ... | wc -w` on
   BSD grep (no `-P`) printed `0` and read as a confident "zero".
-  `runCommand` takes `failOnStderr`; text formats are unchanged. (gudrodur/agent-config#49)
+  `runCommand` takes `failOnStderr`; text formats are unchanged. (#49)
 - A space-padded count is read as the bare integer. BSD (macOS) `wc -l` prints
   `       0`, which `int` and `word` formats rejected as not a non-negative int.
   Both ends are trimmed before validating; only `^\s*\d+\s*$` passes, so `-1`

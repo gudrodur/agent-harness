@@ -558,7 +558,7 @@ export const splitSegmentsDetailed = (command) => {
   // (`a"$'\'"`, `a'x$'`), which bash opens but this splitter does not. Reading escapes
   // there would fold the next command into the span. `literalEnd` is the last index of
   // the literal stretch being read. In a `#` comment no quote opens at all
-  // (gudrodur/agent-config#73, below).
+  // (#73, below).
   // A comment is one bash sees (commentSpans): a `#` after an escaped blank (`a\ #x`), in
   // `${…}` or `$((…))`, or after a removed backslash-newline is a character, and `$'` after
   // it is ANSI-C quoting again. A comment in backticks ends at the closing backtick.
@@ -576,7 +576,7 @@ export const splitSegmentsDetailed = (command) => {
     }
   }
   // Inside a comment a quote or a backslash is a character up to the comment's end
-  // (gudrodur/agent-config#73): bash
+  // (#73): bash
   // opens no quote there, so one read as an opener hid every line up to the next quote character.
   const comments = commentSpans(text).sort((a, b) => a[0] - b[0]);
   for (const [from, to] of comments) literal.push([from, to - 1]);
@@ -1331,8 +1331,8 @@ export const heredocBodies = (command) => {
 // apostrophe inside one opens a string that never closes and hides every
 // command after it: `cat > /tmp/a.md <<'EOF'` with `it's here` in the body made
 // `gh issue create` invisible, so the issue-title gate allowed any title
-// (gudrodur/agent-config#4136, the shape of gudrodur/agent-config#4115,
-// gudrodur/agent-config#4118 and gudrodur/agent-config#4119). Mask the body and terminator
+// (#4136, the shape of #4115,
+// #4118 and #4119). Mask the body and terminator
 // lines in place — same length, newlines kept — so a caller's character
 // indexes still line up, and walk only what the shell runs.
 let maskedFrom = null;
@@ -1373,7 +1373,7 @@ const maskHeredocBodies = (command) => {
 export const atCommandPosition = (command, index) => {
   const source = String(command ?? '');
   // No `<<` means no heredoc: skip the split, the scan and the line table, and
-  // pay only the one native pass `includes` is (the `gudrodur/agent-config#2910` shape).
+  // pay only the one native pass `includes` is (the `#2910` shape).
   const masked = source.includes('<<') ? maskHeredocBodies(source) : null;
   const text = masked ? masked.text : source;
   let single = false;
@@ -1395,7 +1395,7 @@ export const atCommandPosition = (command, index) => {
   }
   if (!masked) return !single && !double && !comment;
   // A match inside a masked body is prose, whatever the walk makes of it: without this a heredoc that
-  // spells out a command would still read as one (the `gudrodur/agent-config#545 row 2`
+  // spells out a command would still read as one (the `#545 row 2`
   // shape, now decided here too).
   let line = 0;
   while (line + 1 < masked.starts.length && masked.starts[line + 1] <= index) line += 1;

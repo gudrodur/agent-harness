@@ -51,7 +51,7 @@ test("heredocBodies says whether the delimiter is quoted, so the shell leaves th
 });
 
 // An opener counts only where bash sees one. Read inside a quote, a comment or
-// arithmetic, it would hide every later line from the gates (round 1 of gudrodur/agent-config#44).
+// arithmetic, it would hide every later line from the gates (round 1 of #44).
 test("a `<<` inside quotes, a comment or arithmetic opens no heredoc", () => {
   for (const head of [
     "printf 'a<<\\n'",
@@ -76,7 +76,7 @@ test("a `<<` inside quotes, a comment or arithmetic opens no heredoc", () => {
 // `$[…]` and a subscript are arithmetic: `a[1<<2]=3` shifts. Main kept these
 // lines because it took only an identifier as the delimiter; reading the
 // whole word, `2]=3` would end the body nowhere and hide every later line
-// (round 2 of gudrodur/agent-config#44). After `declare` or as a plain argument bash does read a
+// (round 2 of #44). After `declare` or as a plain argument bash does read a
 // heredoc there; keeping its body visible to the gates is the safe side.
 test("a `<<` inside `$[…]` or an array subscript opens no heredoc", () => {
   for (const head of [
@@ -344,11 +344,11 @@ test("splitSegments opens a comment only at a word start in a command context", 
 
 // Inside a comment bash sees, a quote and a backslash are plain characters up to the
 // newline (or the backtick that ends a comment in a substitution). Before
-// gudrodur/agent-config#73 a quote
+// #73 a quote
 // opened there and closed at the next quote character, lines later, so the lines between
 // were one segment and no guard judged the command on them. Bash is the oracle: with
 // `echo RAN` in place of the commit, each command prints RAN.
-test("splitSegments reads a quote or a backslash in a comment as a character (gudrodur/agent-config#73)", { skip: spawnSync("bash", ["-c", "true"]).status !== 0 && "no bash" }, () => {
+test("splitSegments reads a quote or a backslash in a comment as a character (#73)", { skip: spawnSync("bash", ["-c", "true"]).status !== 0 && "no bash" }, () => {
   const commit = "git commit --no-verify -m x";
   for (const [run, segments] of [
     [`true # 'x\n${commit}\necho '`, ["true # 'x", commit, "echo '"]],
@@ -752,30 +752,30 @@ test("a word shellWordsDetailed does not mark as split is one word to bash", () 
 
 // The quote/comment walk every blocking gate shares: a match is a real command
 // only if it sits outside a string, a comment or a heredoc body
-// (gudrodur/agent-config#4136). The
+// (#4136). The
 // damage runs both ways: anything the walk mistakes for an open string makes a
 // real command invisible, and every gate using it allows what it should refuse.
 const CREATE = /\bgh\s+issue\s+create\b/g;
 const atCreate = (command) => atCommandPosition(command, command.indexOf("gh issue create"));
 
-// gudrodur/agent-config#4136: an apostrophe in a heredoc body opened a single-quoted span that
+// #4136: an apostrophe in a heredoc body opened a single-quoted span that
 // nothing closed, so the create after the heredoc read as "inside a string" and
-// the issue-title gate allowed any title (gudrodur/agent-config#4115,
-// gudrodur/agent-config#4118, gudrodur/agent-config#4119 reached GitHub).
-test("gudrodur/agent-config#4136: an apostrophe in a quoted heredoc body does not hide the command after it", () => {
+// the issue-title gate allowed any title (#4115,
+// #4118, #4119 reached GitHub).
+test("#4136: an apostrophe in a quoted heredoc body does not hide the command after it", () => {
   const command = `cat > /tmp/a.md <<'EOF'\nit's here\nEOF\ngh issue create -R owner/repo --title "guard: x y" --body-file /tmp/a.md`;
   assert.equal(atCreate(command), true);
   assert.equal(matchesAtCommandPosition(command, CREATE), true);
 });
 
-test("gudrodur/agent-config#4136: the same with an unquoted heredoc, and with a double quote left open in the body", () => {
+test("#4136: the same with an unquoted heredoc, and with a double quote left open in the body", () => {
   const expanded = `cat > /tmp/a.md <<EOF\nit's here\nEOF\ngh issue create --title "infra: x"`;
   assert.equal(matchesAtCommandPosition(expanded, CREATE), true, "an expanding body is data too");
   const openDouble = `cat > /tmp/a.md <<'EOF'\nsay "hello\nEOF\ngh issue create --title "infra: x"`;
   assert.equal(matchesAtCommandPosition(openDouble, CREATE), true, "an unclosed double quote in a body is body");
 });
 
-// The other half of the same rule (gudrodur/agent-config#545 row 2): prose in a body is no command.
+// The other half of the same rule (#545 row 2): prose in a body is no command.
 // Masking decides it for the direct call too, which read a body line as code
 // before, so this is not a no-op against the old engine.
 test("a command spelled inside a heredoc body is still prose", () => {
@@ -846,7 +846,7 @@ test("inside `$(…)` the `)` after the delimiter ends the heredoc body", () => 
 });
 
 // A gate calls atCommandPosition per match, on commands of any size, so the
-// heredoc scan must not run when the text holds no `<<` (gudrodur/agent-config#2910 shape:
+// heredoc scan must not run when the text holds no `<<` (#2910 shape:
 // `text.includes("<<") ? stripHeredocBodies(text) : text`). Assert the work:
 // a counted scan, not a wall-clock race that fails on a loaded machine.
 test("a command with no `<<` is not scanned for heredocs", () => {
