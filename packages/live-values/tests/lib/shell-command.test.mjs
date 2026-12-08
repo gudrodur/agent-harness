@@ -171,6 +171,11 @@ const SHAPES = [
   () => "a[1<<EOF]=3",
   () => "a[1<<2]=3",
   () => "declare a[1<<EOF]=3 2>/dev/null",
+  // A terminator line whose tail, read as code, closes the substitution: bash
+  // ends the body there, so a marker after it runs and must survive the strip.
+  () => "EOF2)",
+  () => "EOFfoo)",
+  () => "EOF> /dev/null)",
 ];
 const SUFFIXES = [(n) => ` ; echo @@L${n}@@`, () => " <<EOF", () => " <<\\EOF", () => " 'q<<EOF'", () => " # <<EOF", () => ""];
 
@@ -914,4 +919,69 @@ test("an ANSI-C or locale-quoted delimiter opens the heredoc bash opens", () => 
   const literal = `cat <<"$EOF"\nbody\n$EOF\ngh issue create --title "infra: x"`;
   assert.deepEqual(heredocBodies(literal).map((h) => [h.tag, h.body]), [["$EOF", "body"]]);
   assert.equal(matchesAtCommandPosition(literal, CREATE), true);
+});
+
+// Inside `$(…)`/`<(…)`/`>(…)`, bash does not need the delimiter alone on the
+// line: it ends the body at any line that STARTS with the delimiter when the
+// rest of the line, read as code, closes the substitution. `EOF2)`, `EOFfoo)`
+// and `EOF> /dev/null)` each end it — bash warns `here-document … delimited by
+// end-of-file`, runs `2)` (command not found) or the redirect, then the `)` and
+// the next line, rc=0. A line with no `)` (`EOF2`) leaves the substitution open
+// and nothing after it runs (rc=2), so the `)` is the discriminator. Bash is the
+// oracle here.
+test("inside `$()` a line that starts with the delimiter ends the body when its tail closes the substitution", {
+  skip: spawnSync("bash", ["-c", "true"]).status !== 0 && "no bash",
+}, () => {
+  const runsCreate = (snippet) =>
+    spawnSync("bash", ["-c", `gh() { printf RAN; }\n${snippet}`], { encoding: "utf8", timeout: 5000, cwd: tmpdir() }).stdout.includes("RAN");
+  for (const [head, terminator] of [
+    ["b=$(cat <<EOF", "EOF2)"],
+    ["b=$(cat <<EOF", "EOFfoo)"],
+    ["b=$(cat <<EOF", "EOF> /dev/null)"],
+    ["b=$(cat <<E", "Exyz)"],
+    ["echo <(cat <<EOF", "EOF2)"],
+    ["true >(cat <<EOF", "EOF2)"],
+  ]) {
+    const command = `${head}\nhi\n${terminator}\ngh issue create --title "infra: x"`;
+    assert.equal(runsCreate(command), true, `bash runs the create after \`${terminator}\``);
+    assert.equal(stripHeredocBodies(command).includes('gh issue create --title "infra: x"'), true, `the strip keeps the create after \`${terminator}\``);
+    assert.equal(matchesAtCommandPosition(command, CREATE), true, `the engine sees the create after \`${terminator}\``);
+  }
+  const open = `b=$(cat <<EOF\nhi\nEOF2\ngh issue create --title "infra: x"`;
+  assert.equal(runsCreate(open), false, "bash rejects it: the substitution never closes, so nothing runs");
+  assert.equal(stripHeredocBodies(open), "b=$(cat <<EOF", "a terminator line with no `)` ends no body");
+  assert.equal(matchesAtCommandPosition(open, CREATE), false);
+});
+
+// The tail must close EXACTLY the substitutions the opener sits in. `EOF))` at
+// depth one is bash's `syntax error near unexpected token ')'`: the first `)`
+// closes the substitution, the second is left over, and nothing in the command
+// runs (rc=2) — so the engine must not read the create after it as code. Two
+// closes are valid where two are open (`b=$( (cat …`), and a `)` left over
+// inside an enclosing double quote is text: `b="$(cat … EOF))"` is one word and
+// runs. Bash is the oracle.
+test("a terminator line whose tail closes more substitutions than are open ends no body", {
+  skip: spawnSync("bash", ["-c", "true"]).status !== 0 && "no bash",
+}, () => {
+  const runsCreate = (snippet) =>
+    spawnSync("bash", ["-c", `gh() { printf RAN; }\n${snippet}`], { encoding: "utf8", timeout: 5000, cwd: tmpdir() }).stdout.includes("RAN");
+  const over = `b=$(cat <<EOF\nhi\nEOF))\ngh issue create --title "infra: x"`;
+  assert.equal(runsCreate(over), false, "bash: syntax error near unexpected token `)`, nothing runs");
+  assert.equal(stripHeredocBodies(over), "b=$(cat <<EOF", "the body runs on: no terminator line closed it");
+  assert.equal(matchesAtCommandPosition(over, CREATE), false);
+  // The valid form with the same tag and one closer stays a command.
+  const one = `b=$(cat <<EOF\nhi\nEOF); gh issue create --title "infra: x"`;
+  assert.equal(runsCreate(one), true);
+  assert.equal(matchesAtCommandPosition(one, CREATE), true);
+  // Two open substitutions take two `)`; three take two and leave one over.
+  const two = `b=$( (cat <<EOF\nhi\nEOF) )\ngh issue create --title "infra: x"`;
+  assert.equal(runsCreate(two), true);
+  assert.equal(matchesAtCommandPosition(two, CREATE), true);
+  const twoPlusOne = `b=$( (cat <<EOF\nhi\nEOF) ) )\ngh issue create --title "infra: x"`;
+  assert.equal(runsCreate(twoPlusOne), false);
+  assert.equal(matchesAtCommandPosition(twoPlusOne, CREATE), false);
+  // The extra `)` inside the enclosing double quotes is text, and the create runs.
+  const quoted = `b="$(cat <<'EOF'\nhi\nEOF))"\ngh issue create --title "infra: x"`;
+  assert.equal(runsCreate(quoted), true);
+  assert.equal(matchesAtCommandPosition(quoted, CREATE), true);
 });

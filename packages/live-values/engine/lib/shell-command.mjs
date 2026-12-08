@@ -11,11 +11,15 @@
 
 // Heredocs, read the way bash reads them. An opener counts only where bash
 // sees one: outside quotes, comments, `${…}` and arithmetic (`$((a<<b))`,
-// `$[a<<b]` and the subscript in `a[1<<2]=3` shift), and inside `$(…)` and
-// `(…)`, which hold commands again
-// (`git commit -m "$(cat <<'EOF'` opens one). A `<<<` herestring opens none,
-// and neither does a backtick span: bash takes it whole, quotes and all, up to
-// the next backtick, so a heredoc in it never reaches past it.
+// `$[a<<b]` and the subscript in `a[1<<2]=3` shift), and inside `$(…)`, `(…)`,
+// `<(…)` and `>(…)`, which hold commands again
+// (`git commit -m "$(cat <<'EOF'` opens one). A `<<<` herestring opens none.
+// A backtick substitution is taken whole, to the next backtick, and no heredoc
+// inside one is found: bash extracts the backtick text first and re-reads it as
+// commands, so `b=` and a backtick around `cat <<'EOF'`, a body of `it's here`
+// and the delimiter do open a heredoc whose body bash runs. This reader misses
+// it, so an apostrophe in that body still opens a span in the quote walk and
+// hides the commands after the heredoc: a known gap (#119), not a decision.
 // The delimiter is the shell word after `<<` or `<<-`, quote-removed:
 // `<<'EOF'`, `<<"EOF"`, `<<\EOF`, `<<E"OF"` and `<<'EOF bar'` each end at the
 // line holding that word, and any quoting in it leaves the body unexpanded.
@@ -26,9 +30,13 @@
 // none would hide every command after it. Each doubt therefore reads as no
 // opener, and a terminator is matched the way bash matches it: the line is the
 // delimiter exactly, or, for `<<-`, the delimiter with its leading tabs
-// stripped; inside a `$(…)` still open after the opener's line, it is the
-// delimiter followed by the `)` that closes the substitution, and only the last
-// heredoc pending on a line may end that way. What follows the delimiter on the
+// stripped; inside a `$(…)`, `<(…)` or `>(…)` still open after the opener's
+// line, it is a line that STARTS with the delimiter and whose rest, read as
+// code, closes the substitution — `EOF)`, and also `EOF2)` or
+// `EOF> /dev/null)`, where bash warns, runs `2)` or the redirect, and goes on —
+// and only the last heredoc pending on a line may end that way. A `)` left over
+// once every open substitution has closed is bash's syntax error (`EOF))` at
+// depth one), so the line ends no body there. What follows the delimiter on the
 // terminator line is code bash runs, so it is not masked. Every `name[` at a
 // word start is read as a subscript, though bash reads one only in an
 // assignment: after `declare`, or as a plain argument, its heredoc stays visible
@@ -314,22 +322,83 @@ const scanLine = (line, stack, found, firstStartsWord) => {
   };
 };
 
+// Does the rest of a terminator line, past the delimiter at `from`, close the
+// substitutions the opener sits in? `closers` of them are still open. bash
+// reads that text as code in the enclosing context: a `)` it reads closes one,
+// a `(` opens one, and a `)` inside a quoted span or after a `#` comment is
+// text, so bash never closes the substitution on that line. With `exact`, one
+// `)` left over after every open one has closed is bash's syntax error
+// (`EOF))` at depth one) — unless the enclosing context is no command context,
+// where that `)` is text (`b="$(cat <<EOF` … `EOF))"` is one word and runs).
+// A `)` right after an `&` is a syntax error in bash too (`EOF &)`); the tail is
+// kept as code there, the allow-biased side.
+const tailCloses = (text, from, closers, enclosing, exact) => {
+  let balance = closers;
+  let quote = '';
+  for (let k = from; k < text.length; k++) {
+    const c = text[k];
+    if (quote === '"') {
+      if (c === '\\') k++;
+      else if (c === '"') quote = '';
+      continue;
+    }
+    if (quote) {
+      if (quote === 'ansi' && c === '\\') k++;
+      else if (c === "'") quote = '';
+      continue;
+    }
+    if (c === '\\') {
+      k++;
+      continue;
+    }
+    if (c === "'") {
+      quote = "'";
+      continue;
+    }
+    if (c === '$' && text[k + 1] === "'") {
+      quote = 'ansi';
+      k++;
+      continue;
+    }
+    if (c === '"') {
+      quote = '"';
+      continue;
+    }
+    // A `#` at a word start opens a comment to the end of the line: no `)` follows.
+    if (c === '#' && (k === from || /[\s;&|()<>]/.test(text[k - 1]))) break;
+    if (c === '(') {
+      balance++;
+      continue;
+    }
+    if (c !== ')') continue;
+    balance--;
+    if (balance === 0 && !exact) return true;
+    if (balance >= 0) continue;
+    // Past the close: outside a command context the rest of the line is text and
+    // the substitutions did close; in one, bash has a syntax error there.
+    return enclosing !== 'top';
+  }
+  return balance === 0;
+};
+
 // Where `line` ends heredoc `h`'s body, as bash reads it: the index past the
 // delimiter, or -1 when the line does not end it. The line is the delimiter
 // exactly; `<<-` strips its leading tabs and nothing else, so a body line
 // indented with spaces (a markdown code block, say) never ends it. Inside a
-// `$(…)` still open after the opener's line, bash ends the body at the
-// delimiter followed by the `)` that closes it: `b=$(cat <<'EOF'` … `EOF)`
-// runs what follows the `)`. The index stops at the delimiter, so the caller
-// keeps the `)` and the tail after it as code.
+// `$(…)`, `<(…)` or `>(…)` still open after the opener's line bash is reading
+// code again, so the body ends at any line that starts with the delimiter when
+// the rest of it closes the substitution (`b=$(cat <<'EOF'` … `EOF)`, and also
+// `EOF2)` or `EOF> /dev/null)`). The index stops at the delimiter, so the caller
+// keeps the code between it and the `)`, and the `)` itself, as code.
 const endsBody = (line, h) => {
   const tabs = h.strip ? /^\t*/.exec(line)[0].length : 0;
   const text = line.slice(tabs);
   if (text === h.tag) return line.length;
   if (!h.paren || !text.startsWith(h.tag)) return -1;
-  let k = h.tag.length;
-  while (text[k] === ' ' || text[k] === '\t') k++;
-  return text[k] === ')' ? tabs + h.tag.length : -1;
+  // Unknown closers (an enclosing `case` may take a `)` for a pattern): the
+  // first `)` the shell reads decides, as before.
+  if (!tailCloses(text, h.tag.length, h.closers ?? 1, h.enclosing, h.closers !== null)) return -1;
+  return tabs + h.tag.length;
 };
 
 // Every heredoc in the command, in order: { head, tag, quoted, from, to, tail },
@@ -358,6 +427,13 @@ const scanHeredocs = (lines) => {
       // one that closed there reads its body after the outer line.
       const subs = h.subs.filter((c) => stack.includes(c));
       h.paren = at === found.length - 1 && subs.length > 0;
+      // How many `)` the terminator line's tail must close, and the context the
+      // text past the last one is read in (see endsBody). An enclosing `case`
+      // leaves the count unknown: a `)` may end a pattern there instead.
+      h.closers = h.paren && !stack.some((c) => c.cases > 0)
+        ? stack.filter((c) => c.t === 'sub' || c.t === 'paren').length
+        : null;
+      h.enclosing = stack.filter((c) => c.t !== 'sub' && c.t !== 'paren').at(-1)?.t ?? 'top';
       const from = i;
       let end = -1;
       while (i < lines.length) {
@@ -1252,7 +1328,8 @@ const maskHeredocBodies = (command) => {
     }
     text = blanked.join('\n');
   }
-  // Line starts, so an index's line is a lookup rather than a second walk.
+  // Line starts, one per line, so an index's line is a walk over the lines
+  // rather than a second walk over their characters.
   const starts = [0];
   for (let i = 0; i < text.length; i += 1) if (text[i] === '\n') starts.push(i + 1);
   maskedFrom = command;

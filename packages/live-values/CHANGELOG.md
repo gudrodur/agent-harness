@@ -31,11 +31,16 @@ All notable changes to this project are documented here. The format follows
   delimiter lines are masked in place, keeping length and newlines so a caller's character
   indexes still line up; a command with no `<<` is not scanned. The terminator is matched as
   bash matches it: the line is the delimiter exactly (`<<-` strips leading tabs and nothing
-  else), a `)` closes a `$(…)`/`<(…)` body only while a substitution the opener sits in is
-  still open and only for the last heredoc pending on the line, and code after the delimiter
-  on the terminator line (`EOF); …`) stays code. `<<$'EOF'` (ANSI-C) and `<<$"EOF"` (locale
+  else); inside a `$(…)`/`<(…)`/`>(…)` body a `)` closes the substitution only while one the
+  opener sits in is still open and only for the last heredoc pending on the line, and any
+  line that starts with the delimiter and whose tail closes the substitution ends the body
+  there (`EOF)`, and also `EOF2)` or `EOF> /dev/null)`, where bash runs `2)` or the redirect
+  first); a `)` left over once they have closed is bash's syntax error and ends no body
+  (`EOF))`), while code after the delimiter on the terminator line (`EOF); …`) stays code.
+  `<<$'EOF'` (ANSI-C) and `<<$"EOF"` (locale
   quoting) read as bash reads them, and `stripHeredocBodies` keeps the tail after the
-  delimiter. The bundle in `dist/` is rebuilt.
+  delimiter. A heredoc inside a backtick substitution is still not masked (a known gap,
+  #119). The bundle in `dist/` is rebuilt.
 - `splitSegments` reads a quote or a backslash inside a `#` comment as a character, as bash
   does (#73): `true # 'x` followed by more lines was one segment up to the next quote, which
   hid the lines between from every gate. The bundle in `dist/` is rebuilt.

@@ -312,6 +312,59 @@ var scanLine = (line, stack, found, firstStartsWord) => {
     nextStartsWord: !continued || n < 2 || WORD_END.test(line[n - 2])
   };
 };
+var tailCloses = (text, from, closers, enclosing, exact) => {
+  let balance = closers;
+  let quote = "";
+  for (let k = from;k < text.length; k++) {
+    const c = text[k];
+    if (quote === '"') {
+      if (c === "\\")
+        k++;
+      else if (c === '"')
+        quote = "";
+      continue;
+    }
+    if (quote) {
+      if (quote === "ansi" && c === "\\")
+        k++;
+      else if (c === "'")
+        quote = "";
+      continue;
+    }
+    if (c === "\\") {
+      k++;
+      continue;
+    }
+    if (c === "'") {
+      quote = "'";
+      continue;
+    }
+    if (c === "$" && text[k + 1] === "'") {
+      quote = "ansi";
+      k++;
+      continue;
+    }
+    if (c === '"') {
+      quote = '"';
+      continue;
+    }
+    if (c === "#" && (k === from || /[\s;&|()<>]/.test(text[k - 1])))
+      break;
+    if (c === "(") {
+      balance++;
+      continue;
+    }
+    if (c !== ")")
+      continue;
+    balance--;
+    if (balance === 0 && !exact)
+      return true;
+    if (balance >= 0)
+      continue;
+    return enclosing !== "top";
+  }
+  return balance === 0;
+};
 var endsBody = (line, h) => {
   const tabs = h.strip ? /^\t*/.exec(line)[0].length : 0;
   const text = line.slice(tabs);
@@ -319,10 +372,9 @@ var endsBody = (line, h) => {
     return line.length;
   if (!h.paren || !text.startsWith(h.tag))
     return -1;
-  let k = h.tag.length;
-  while (text[k] === " " || text[k] === "\t")
-    k++;
-  return text[k] === ")" ? tabs + h.tag.length : -1;
+  if (!tailCloses(text, h.tag.length, h.closers ?? 1, h.enclosing, h.closers !== null))
+    return -1;
+  return tabs + h.tag.length;
 };
 var scanHeredocs = (lines) => {
   const out = [];
@@ -340,6 +392,8 @@ var scanHeredocs = (lines) => {
       const h = found[at];
       const subs = h.subs.filter((c) => stack.includes(c));
       h.paren = at === found.length - 1 && subs.length > 0;
+      h.closers = h.paren && !stack.some((c) => c.cases > 0) ? stack.filter((c) => c.t === "sub" || c.t === "paren").length : null;
+      h.enclosing = stack.filter((c) => c.t !== "sub" && c.t !== "paren").at(-1)?.t ?? "top";
       const from = i;
       let end = -1;
       while (i < lines.length) {
