@@ -312,8 +312,9 @@ var scanLine = (line, stack, found, firstStartsWord) => {
     nextStartsWord: !continued || n < 2 || WORD_END.test(line[n - 2])
   };
 };
-var tailCloses = (text, from, closers, enclosing, exact) => {
+var tailCloses = (text, from, closers, enclosing) => {
   let balance = closers;
+  let closed = false;
   let quote = "";
   for (let k = from;k < text.length; k++) {
     const c = text[k];
@@ -357,13 +358,13 @@ var tailCloses = (text, from, closers, enclosing, exact) => {
     if (c !== ")")
       continue;
     balance--;
-    if (balance === 0 && !exact)
-      return true;
-    if (balance >= 0)
-      continue;
-    return enclosing !== "top";
+    if (balance === 0)
+      closed = true;
+    if (balance < 0) {
+      return enclosing !== "top";
+    }
   }
-  return balance === 0;
+  return closed;
 };
 var endsBody = (line, h) => {
   const tabs = h.strip ? /^\t*/.exec(line)[0].length : 0;
@@ -372,26 +373,28 @@ var endsBody = (line, h) => {
     return line.length;
   if (!h.paren || !text.startsWith(h.tag))
     return -1;
-  if (!tailCloses(text, h.tag.length, h.closers ?? 1, h.enclosing, h.closers !== null))
+  if (!tailCloses(text, h.tag.length, h.closers ?? 1, h.enclosing))
     return -1;
   return tabs + h.tag.length;
 };
+var scanCount = 0;
 var scanHeredocs = (lines) => {
+  scanCount += 1;
   const out = [];
   const stack = [{ t: "top", cases: 0 }];
   const found = [];
   let startsWord = true;
   let i = 0;
-  while (i < lines.length) {
-    const { ends, nextStartsWord } = scanLine(lines[i], stack, found, startsWord);
-    startsWord = nextStartsWord;
-    i++;
-    if (!ends || found.length === 0)
-      continue;
-    for (let at = 0;at < found.length; at++) {
-      const h = found[at];
+  const readLine = (text, firstStartsWord, isTail) => {
+    const { ends, nextStartsWord } = scanLine(text, stack, found, firstStartsWord);
+    if (found.length === 0 || !ends && !isTail)
+      return nextStartsWord;
+    const opened = found.splice(0, found.length);
+    let next = nextStartsWord;
+    for (let at = 0;at < opened.length; at++) {
+      const h = opened[at];
       const subs = h.subs.filter((c) => stack.includes(c));
-      h.paren = at === found.length - 1 && subs.length > 0;
+      h.paren = at === opened.length - 1 && subs.length > 0;
       h.closers = h.paren && !stack.some((c) => c.cases > 0) ? stack.filter((c) => c.t === "sub" || c.t === "paren").length : null;
       h.enclosing = stack.filter((c) => c.t !== "sub" && c.t !== "paren").at(-1)?.t ?? "top";
       const from = i;
@@ -402,18 +405,21 @@ var scanHeredocs = (lines) => {
           break;
         i++;
       }
-      out.push({
-        head: h.head,
-        tag: h.tag,
-        quoted: h.quoted,
-        from,
-        to: i,
-        tail: end >= 0 ? lines[i].slice(end) : ""
-      });
+      const tail = end >= 0 ? lines[i].slice(end) : "";
+      out.push({ head: h.head, tag: h.tag, quoted: h.quoted, from, to: i, tail });
       if (i < lines.length)
         i++;
+      if (tail)
+        next = readLine(tail, true, true);
+      else
+        next = true;
     }
-    found.length = 0;
+    return next;
+  };
+  while (i < lines.length) {
+    const text = lines[i];
+    i++;
+    startsWord = readLine(text, startsWord, false);
   }
   for (const h of found)
     out.push({ head: h.head, tag: h.tag, quoted: h.quoted, from: lines.length, to: lines.length, tail: "" });
@@ -454,7 +460,7 @@ var splitSegmentsDetailed = (command) => {
     for (const h of scanHeredocs(lines)) {
       if (h.from >= lines.length)
         continue;
-      const end = h.to < lines.length ? starts[h.to] + lines[h.to].length : text.length;
+      const end = h.to < lines.length ? starts[h.to] + lines[h.to].length - h.tail.length : text.length;
       literal.push([starts[h.from], end]);
     }
   }

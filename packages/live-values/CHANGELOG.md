@@ -33,16 +33,21 @@ All notable changes to this project are documented here. The format follows
   bash matches it: the line is the delimiter exactly (`<<-` strips leading tabs and nothing
   else); inside a `$(…)`/`<(…)`/`>(…)` body a `)` closes the substitution only while one the
   opener sits in is still open and only for the last heredoc pending on the line, and any
-  line that starts with the delimiter and whose tail closes the substitution ends the body
-  there (`EOF)`, and also `EOF2)` or `EOF> /dev/null)`, where bash runs `2)` or the redirect
-  first); a `)` left over once they have closed is bash's syntax error and ends no body
-  (`EOF))`), while code after the delimiter on the terminator line (`EOF); …`) stays code.
+  line that starts with the delimiter and whose tail brings the open substitutions back to
+  zero ends the body there (`EOF)`, and also `EOF2)` or `EOF> /dev/null)`, where bash runs
+  `2)` or the redirect first); the body ends at the first `)` that returns the count to zero,
+  so a `(` after it is outer code and may close on a later line (`EOF); (:` with its `)` on
+  the next line is a body end). A `)` that takes the count past zero is bash's syntax error
+  and ends no body (`EOF))`, `EOF) ) )`), while code after the delimiter on the terminator
+  line (`EOF); …`) stays code and is read as code: it closes the substitution and the quote
+  the opener line left open, and a heredoc it opens (`A); cat <<'B'`) is found before the
+  next line, so a later heredoc gets the right closer count.
   `<<$'EOF'` (ANSI-C) and `<<$"EOF"` (locale
   quoting) read as bash reads them, and `stripHeredocBodies` keeps the tail after the
   delimiter. A heredoc inside a backtick substitution is still not masked (a known gap,
-  #119). The bundle in `dist/` is rebuilt.
+  gudrodur/agent-harness#119). The bundle in `dist/` is rebuilt.
 - `splitSegments` reads a quote or a backslash inside a `#` comment as a character, as bash
-  does (#73): `true # 'x` followed by more lines was one segment up to the next quote, which
+  does (gudrodur/agent-config#73): `true # 'x` followed by more lines was one segment up to the next quote, which
   hid the lines between from every gate. The bundle in `dist/` is rebuilt.
 - `checkLocal` no longer misses a redirect that follows an escaped quote: `echo \' > /tmp \'`
   returned `ok: true` because `\'` opened a quote span that hid the real `> /tmp`. The write
@@ -74,17 +79,17 @@ All notable changes to this project are documented here. The format follows
   only after bash's own blanks and operators. The second `$` of `$$` opens no `$'...'`, so a quote
   after the pid parameter hides no flag after it. Known limits: `splitSegments` does not
   join, so an operator split by a backslash-newline gives different segments, and a lone
-  backslash at the very end of the text is kept. (#57)
+  backslash at the very end of the text is kept. (gudrodur/agent-config#57)
 - A `word` or `int` query whose earlier pipeline stage died is could-not-check, even with
   stderr silenced: `grep -oP … 2>/dev/null | wc -w` no longer reads
   0. Only exit 2 or more on an earlier stage counts, and 141 (SIGPIPE from `head -1`) is
   excluded; exit 1 never counts (no-match `grep`, `git grep`, `jq -e`, a loop whose last
   test was false), and a compound stage is not labelled by its closing keyword. `runCommand` takes `deadStages`. Documented in `docs/grammar.md`
-  and the README; snapshot-path and `runCommand` unit tests added. (#51)
+  and the README; snapshot-path and `runCommand` unit tests added. (gudrodur/agent-config#51)
 - A `word` or `int` query that writes to stderr is `QUERY_FAILED` (could not check), not a
   value. A pipeline reports only its last stage's status, so `grep -oP ... | wc -w` on
   BSD grep (no `-P`) printed `0` and read as a confident "zero".
-  `runCommand` takes `failOnStderr`; text formats are unchanged. (#49)
+  `runCommand` takes `failOnStderr`; text formats are unchanged. (gudrodur/agent-config#49)
 - A space-padded count is read as the bare integer. BSD (macOS) `wc -l` prints
   `       0`, which `int` and `word` formats rejected as not a non-negative int.
   Both ends are trimmed before validating; only `^\s*\d+\s*$` passes, so `-1`
