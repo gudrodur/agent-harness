@@ -184,6 +184,13 @@ if [ -n "$RESEAT" ]; then
   case "$RESEAT" in *[!0-9]*) die "--reseat takes a numeric window id, got: $RESEAT" ;; esac
   [ -n "$ROLE" ] || die "--reseat needs --role: the new seat takes that role from the seat in window $RESEAT"
   [ -z "$RESUME" ] || die "--reseat and --resume do not combine"
+  # The operator's reseat rules, under the same config root as the other files
+  # the briefs name: a fresh seat that has not run a reseat learns them the hard
+  # way (four avoidable mistakes on 2026-11-27). Checked before launch: the
+  # skill moved once (seat-refresh-restart -> fleet, 2026-11-30) and the prompt
+  # kept naming the old path for a week, so a missing file is a refusal.
+  RESEAT_RULES="$(config_root)/skills/fleet/references/reseat-one-seat.md"
+  [ -f "$RESEAT_RULES" ] || die "--reseat: the reseat rules the new seat must read are missing: $RESEAT_RULES" 2
   # Taking the role from the wrong seat would leave the named window open.
   HOLDER=$(node "$HERE/seat-handover.mjs" holder "$ROLE") || die "could not read the role store — nothing launched"
   [ "$(printf '%s' "$HOLDER" | jq -r .held)" = true ] \
@@ -308,10 +315,6 @@ if [ -n "$RESEAT" ]; then
   # the window from its own environment, not this one's.
   PIN=""
   [ -n "${AGENT_SWITCHBOARD_DB:-}" ] && PIN="AGENT_SWITCHBOARD_DB=$(printf '%q' "$AGENT_SWITCHBOARD_DB") "
-  # The operator's reseat rules, under the same config root as the other files
-  # the briefs name: a fresh seat that has not run a reseat learns them the hard
-  # way (four avoidable mistakes on 2026-11-27).
-  RESEAT_RULES="$(config_root)/skills/seat-refresh-restart/references/reseat-one-seat.md"
   MSG="This tab replaces the seat in window $RESEAT (claude-tab.sh --reseat${RC_NAME:+, Remote Control \"$RC_NAME\"}). Before anything else run these two commands in order and read their output: 1) ${PIN}node $HERE/agent-send.mjs --claim-role $ROLE --take-over   2) ${PIN}$HERE/claude-tab.sh --retire $RESEAT   The second closes the old window and refuses, with an exit code and a reason, when closing it is not safe: report that reason and do not close the window another way. Then read $RESEAT_RULES, the operator's rules for handing one seat to a fresh tab, and follow them."
   if [ -n "$BRIEF" ]; then MSG="$MSG Then read $BRIEF and carry it out in full."
   else MSG="$MSG Then reply with one line saying you are ready, then wait for instructions."; fi
