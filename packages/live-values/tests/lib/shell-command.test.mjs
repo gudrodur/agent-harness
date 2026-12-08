@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import * as shell from "../../engine/lib/shell-command.mjs";
 
-const { heredocBodies, shellWords, splitSegmentsDetailed, stripHeredocBodies } = shell;
+const { atCommandPosition, heredocBodies, matchesAtCommandPosition, shellWords, splitSegmentsDetailed, stripHeredocBodies } = shell;
 
 test("stripHeredocBodies keeps head lines and drops bodies, several tags on a line in order", () => {
   assert.equal(stripHeredocBodies("cat > f <<EOF\nbody\nEOF\nls"), "cat > f <<EOF\nls");
@@ -742,4 +742,176 @@ test("a word shellWordsDetailed does not mark as split is one word to bash", () 
     if (d.split) assert.ok(count > 1, `${word} is marked split, and bash splits it with these values`);
     else assert.equal(count, 1, `bash splits ${word}, which is not marked split`);
   }
+});
+
+// The quote/comment walk every blocking gate shares: a match is a real command
+// only if it sits outside a string, a comment or a heredoc body (#4136). The
+// damage runs both ways: anything the walk mistakes for an open string makes a
+// real command invisible, and every gate using it allows what it should refuse.
+const CREATE = /\bgh\s+issue\s+create\b/g;
+const atCreate = (command) => atCommandPosition(command, command.indexOf("gh issue create"));
+
+// #4136: an apostrophe in a heredoc body opened a single-quoted span that
+// nothing closed, so the create after the heredoc read as "inside a string" and
+// the issue-title gate allowed any title (#4115, #4118, #4119 reached GitHub).
+test("#4136: an apostrophe in a quoted heredoc body does not hide the command after it", () => {
+  const command = `cat > /tmp/a.md <<'EOF'\nit's here\nEOF\ngh issue create -R owner/repo --title "guard: x y" --body-file /tmp/a.md`;
+  assert.equal(atCreate(command), true);
+  assert.equal(matchesAtCommandPosition(command, CREATE), true);
+});
+
+test("#4136: the same with an unquoted heredoc, and with a double quote left open in the body", () => {
+  const expanded = `cat > /tmp/a.md <<EOF\nit's here\nEOF\ngh issue create --title "infra: x"`;
+  assert.equal(matchesAtCommandPosition(expanded, CREATE), true, "an expanding body is data too");
+  const openDouble = `cat > /tmp/a.md <<'EOF'\nsay "hello\nEOF\ngh issue create --title "infra: x"`;
+  assert.equal(matchesAtCommandPosition(openDouble, CREATE), true, "an unclosed double quote in a body is body");
+});
+
+// The other half of the same rule (#545 row 2): prose in a body is no command.
+// Masking decides it for the direct call too, which read a body line as code
+// before, so this is not a no-op against the old engine.
+test("a command spelled inside a heredoc body is still prose", () => {
+  const command = `cat > /tmp/b.md <<'EOF'\ngh issue create --title "infra: prose"\nEOF\nls`;
+  assert.equal(matchesAtCommandPosition(command, CREATE), false);
+  assert.equal(atCommandPosition(command, command.indexOf("gh issue create")), false);
+});
+
+// An unclosed heredoc swallows the rest of the command, as the shell would: nothing after it runs.
+test("an unclosed heredoc body masks to the end of the command", () => {
+  const command = `cat > /tmp/a.md <<'EOF'\nbody\ngh issue create --title "infra: x"`;
+  assert.equal(matchesAtCommandPosition(command, CREATE), false);
+});
+
+// Regression: the masking must not blunt the walk itself. A real quoted string still spans lines.
+test("a real single-quoted string still hides what is inside it, across lines", () => {
+  const command = `git commit -m 'a message\nwith gh issue create --title "x" in it'`;
+  assert.equal(matchesAtCommandPosition(command, CREATE), false);
+  assert.equal(atCommandPosition(command, command.indexOf("with gh")), false);
+});
+
+test("an unquoted command and a command after a heredoc are still found", () => {
+  assert.equal(matchesAtCommandPosition('gh issue create --title "infra: x"', CREATE), true);
+  assert.equal(matchesAtCommandPosition("echo gh issue create", CREATE), true, "unquoted echo is indistinguishable, by design");
+  const two = `cat > /tmp/a.md <<'EOF'\nprose\nEOF\ncd /repo && gh issue create --title "infra: x"`;
+  assert.equal(matchesAtCommandPosition(two, CREATE), true);
+});
+
+// `<<-` strips leading TABS only, and a plain heredoc ends at the delimiter
+// exactly. Trimming the line ended the body at an indented `    EOF` (a markdown
+// code block in the body), and the apostrophe after it then hid the create.
+test("only a line holding the delimiter exactly ends a heredoc; `<<-` strips tabs and nothing else", () => {
+  assert.equal(stripHeredocBodies("cat <<EOF\nbody\n  EOF\nEOF\nls"), "cat <<EOF\nls");
+  assert.equal(stripHeredocBodies("cat <<-EOF\nbody\n  EOF\nEOF\nls"), "cat <<-EOF\nls");
+  assert.equal(stripHeredocBodies("cat <<-EOF\n\tbody\n\tEOF\nls"), "cat <<-EOF\nls");
+  const command = [
+    "cat > /tmp/a.md <<'EOF'",
+    "Run:",
+    "",
+    "    cat <<'EOF'",
+    "    x",
+    "    EOF",
+    "",
+    "That's the repro.",
+    "EOF",
+    'gh issue create --title "infra: x" --body x',
+  ].join("\n");
+  // The space-indented `    EOF` and the apostrophe line stay in the body, and
+  // the body ends at the column-0 `EOF`, so the create after it is visible.
+  assert.equal(atCommandPosition(command, command.indexOf("    x")), false);
+  assert.equal(atCommandPosition(command, command.indexOf("That's the repro.")), false);
+  assert.equal(matchesAtCommandPosition(command, CREATE), true);
+  assert.equal(atCreate(command), true);
+});
+
+// Inside `$(…)` that is still open after the opener's line, bash ends the body
+// at the delimiter followed by the `)` closing the substitution; at the top
+// level, `EOF)` is body text. Before this the body ran to the end of the
+// command and masked the create after it.
+test("inside `$(…)` the `)` after the delimiter ends the heredoc body", () => {
+  const command = `b=$(cat <<'EOF'\nhello\nEOF)\ngh issue create --title "infra: x"`;
+  assert.equal(atCommandPosition(command, command.indexOf("hello")), false, "the body is masked");
+  assert.equal(matchesAtCommandPosition(command, CREATE), true);
+  assert.equal(atCreate(command), true);
+  const top = `cat <<'EOF'\nhello\nEOF)\nls`;
+  assert.equal(atCommandPosition(top, top.indexOf("hello")), false);
+  assert.equal(atCommandPosition(top, top.indexOf("ls")), false, "`EOF)` is no terminator at the top level");
+});
+
+// A gate calls atCommandPosition per match, on commands of any size, so the
+// heredoc scan must not run when the text holds no `<<` (#2910 shape:
+// `text.includes("<<") ? stripHeredocBodies(text) : text`). Compare against one
+// bare `includes` pass, which even the early return pays: the full split, scan
+// and line table cost thousands of times more (measured 44 ms vs 0.015 ms on
+// ~780 kB before the early return).
+test("a command with no `<<` is not scanned for heredocs", () => {
+  const line = "echo hello world with some words in it";
+  const big = Array.from({ length: 20_000 }, () => line).join("\n");
+  const twin = `${big}\n`; // distinct, so the one-entry mask memo never hits
+  const median = (fn) => {
+    for (let k = 0; k < 3; k++) fn(k % 2 ? twin : big);
+    const times = [];
+    for (let k = 0; k < 15; k++) {
+      const t0 = performance.now();
+      fn(k % 2 ? twin : big);
+      times.push(performance.now() - t0);
+    }
+    return times.sort((a, b) => a - b)[7];
+  };
+  const scan = median((text) => atCommandPosition(text, 3));
+  const onePass = median((text) => text.includes("<<"));
+  assert.ok(scan < onePass * 20 + 0.5, `no-heredoc scan took ${scan.toFixed(3)} ms, ${(scan / onePass).toFixed(0)}x one includes pass`);
+});
+
+// The delimiter's own line can carry code after it. Bash ends the body at
+// `EOF`, then runs `); gh issue create …`; masking the whole terminator line
+// made the create invisible while the pre-fix engine saw it.
+test("code after the delimiter on the terminator line stays code", () => {
+  const command = `b=$(cat <<'EOF'\nhi\nEOF); gh issue create --title "infra: x"`;
+  assert.equal(atCommandPosition(command, command.indexOf("hi")), false, "the body is masked");
+  assert.equal(atCommandPosition(command, command.indexOf("gh issue create")), true);
+  assert.equal(matchesAtCommandPosition(command, CREATE), true);
+  assert.equal(stripHeredocBodies(command), `b=$(cat <<'EOF'\n); gh issue create --title "infra: x"`);
+});
+
+// The `)` form belongs to the substitution the `)` closes, which need not be
+// the innermost context: a plain `(…)` inside `$(…)` and a process substitution
+// (`<(...)`/`>(...)`) both hold commands and close at `)` in bash.
+test("a `)` ends the body inside a `(…)` nested in `$(…)` and inside a process substitution", () => {
+  for (const [head, terminator] of [
+    [`b=$( (cat <<'EOF'`, "EOF) )"],
+    ["echo <(cat <<'EOF'", "EOF)"],
+    ["cat >(cat <<'EOF'", "EOF)"],
+  ]) {
+    const command = `${head}\nhi\n${terminator}\ngh issue create --title "infra: x"`;
+    assert.equal(atCommandPosition(command, command.indexOf("hi")), false, `${head}: body`);
+    assert.equal(matchesAtCommandPosition(command, CREATE), true, head);
+  }
+});
+
+// Only the last pending heredoc on a line may end with `)`; for an earlier one
+// bash does not end the body there, and the command after it never runs (the
+// reviewer's probe is a syntax error). Restricting it keeps a gate from acting
+// on a command bash rejects.
+test("only the last pending heredoc on a line may end with `)`", () => {
+  const bad = `b=$(cat <<'A' <<'B'\n1\nA)\n2\nB)\ngh issue create --title "infra: x"`;
+  assert.equal(matchesAtCommandPosition(bad, CREATE), false, "bash rejects this: `A)` cannot end the first body");
+  assert.equal(stripHeredocBodies(bad), `b=$(cat <<'A' <<'B'`, "the first body runs to the end");
+  const good = `b=$(cat <<'A' <<'B'\n1\nA\n2\nB)\ngh issue create --title "infra: x"`;
+  assert.equal(matchesAtCommandPosition(good, CREATE), true, "the last pending body may end at `B)`");
+  assert.equal(stripHeredocBodies(good), `b=$(cat <<'A' <<'B'\n)\ngh issue create --title "infra: x"`);
+});
+
+// A delimiter is a shell word: `$'…'` is ANSI-C quoting and opens a heredoc,
+// `$"…"` is locale quoting whose quote removal leaves the text, and a `$`
+// inside double quotes stays literal.
+test("an ANSI-C or locale-quoted delimiter opens the heredoc bash opens", () => {
+  const ansi = `cat <<$'EOF'\nit's here\nEOF\ngh issue create --title "infra: x"`;
+  assert.deepEqual(heredocBodies(ansi), [{ head: "cat <<$'EOF'", tag: "EOF", body: "it's here", quoted: true }]);
+  assert.equal(matchesAtCommandPosition(ansi, CREATE), true);
+  const locale = `cat <<$"EOF"\nbody\nEOF\ngh issue create --title "infra: x"`;
+  assert.deepEqual(heredocBodies(locale).map((h) => [h.tag, h.body]), [["EOF", "body"]]);
+  assert.equal(matchesAtCommandPosition(locale, CREATE), true);
+  const literal = `cat <<"$EOF"\nbody\n$EOF\ngh issue create --title "infra: x"`;
+  assert.deepEqual(heredocBodies(literal).map((h) => [h.tag, h.body]), [["$EOF", "body"]]);
+  assert.equal(matchesAtCommandPosition(literal, CREATE), true);
 });
