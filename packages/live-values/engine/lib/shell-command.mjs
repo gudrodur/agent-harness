@@ -1379,13 +1379,26 @@ export const atCommandPosition = (command, index) => {
   let single = false;
   let double = false;
   let comment = false;
+  // `$'…'` is ANSI-C quoting: a backslash escapes the next character, `\'`
+  // included, so the span ends at the first unescaped `'`.
+  let ansi = false;
   for (let i = 0; i < index; i += 1) {
     const c = text[i];
     if (comment) {
       if (c === '\n') comment = false;
       continue;
     }
+    if (ansi) {
+      if (c === '\\') i += 1;
+      else if (c === "'") ansi = false;
+      continue;
+    }
     if (c === '\\' && !single) {
+      i += 1;
+      continue;
+    }
+    if (c === '$' && !single && !double && text[i + 1] === "'") {
+      ansi = true;
       i += 1;
       continue;
     }
@@ -1393,7 +1406,7 @@ export const atCommandPosition = (command, index) => {
     else if (c === '"' && !single) double = !double;
     else if (c === '#' && !single && !double && (i === 0 || /\s/.test(text[i - 1]))) comment = true;
   }
-  if (!masked) return !single && !double && !comment;
+  if (!masked) return !single && !double && !ansi && !comment;
   // A match inside a masked body is prose, whatever the walk makes of it: without this a heredoc that
   // spells out a command would still read as one (the `#545 row 2`
   // shape, now decided here too).
@@ -1403,7 +1416,7 @@ export const atCommandPosition = (command, index) => {
   // terminator line is code, at its own index.
   const blank = masked.lines.get(line);
   if (blank !== undefined && index - masked.starts[line] < blank) return false;
-  return !single && !double && !comment;
+  return !single && !double && !ansi && !comment;
 };
 
 export const matchesAtCommandPosition = (command, re) => {

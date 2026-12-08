@@ -24,6 +24,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- `atCommandPosition` enters `$'...'` ANSI-C quoting: a backslash escapes the next
+  character, `\'` included, so `echo $'it\'s'; gh issue create` no longer reads as
+  one open string that hides the command after it.
+- A check in a linked worktree with no snapshot store of its own (the store is
+  gitignored) reads the main checkout's store instead of judging every snapshot span by
+  its date alone. `--snapshot` still writes to the tree's own path.
 - The quote walk in `engine/lib/shell-command.mjs` (`atCommandPosition`, and every gate
   that shares it) treats a heredoc body as data: an apostrophe in it no longer opens a
   single-quoted span that hid every command after the heredoc, the shape that let a

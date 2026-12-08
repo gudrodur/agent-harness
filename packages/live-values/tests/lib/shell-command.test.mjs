@@ -1046,3 +1046,18 @@ test("a heredoc opened in the kept tail is found, and the tail closes what it le
   // `<<EOF` as text.
   assert.equal(heredocBodies(cases[3][1]).length, 1);
 });
+
+// Retro row 67: `$'…'` is ANSI-C quoting, where a backslash escapes the next
+// character, `\'` included. The walk took the `'` for a plain single quote,
+// closed it at the escaped one and opened another at the tail, hiding the
+// command that follows.
+test("an ANSI-C `$'…'` span with an escaped quote does not hide the command after it", () => {
+  assert.equal(atCreate(`echo $'it\\'s'; gh issue create --title "x"`), true);
+  assert.equal(atCreate(`echo $'it\\'s' && gh issue create --title "x"`), true);
+});
+
+test("a command spelled inside an ANSI-C span stays data, and `$'` inside double quotes is no span", () => {
+  assert.equal(atCreate(`echo $'a\\'; gh issue create'`), false);
+  assert.equal(atCreate(`echo "$'" ; gh issue create --title "x"`), true);
+  assert.equal(atCreate(`echo $'a\\\\'; gh issue create --title "x"`), true, "an escaped backslash ends the escape");
+});

@@ -467,3 +467,24 @@ test("--refresh-world is one mode, and source must be repo or world", () => {
   const ok = sandbox({ doc: `A ${M("three", "3")}.\n`, registry: { three: { ...THREE, source: "repo" } } });
   assert.equal(cli(ok, "--check").status, 0);
 });
+
+// Retro row 57: data/live-snapshots.json is gitignored, so a linked worktree has
+// no store of its own and judged every snapshot span by its date alone, while
+// --check in the main checkout read the real store. A worktree with no store
+// reads the main checkout's.
+test("a linked worktree with no store reads the main checkout's store", () => {
+  const git = (cwd, ...args) => spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" });
+  const main = sandbox({ doc: hostDoc(`6 (measured ${day(ago(0))})`), registry: HOST });
+  assert.equal(git(main, "init", "-q", "-b", "main").status, 0);
+  assert.equal(git(main, "add", "AGENTS.md", "live-values.json").status, 0);
+  assert.equal(git(main, "commit", "-q", "-m", "x").status, 0);
+  fs.mkdirSync(path.join(main, "data"));
+  fs.writeFileSync(path.join(main, "data", "live-snapshots.json"), JSON.stringify({ host: { value: "5", measuredAt: ago(0) } }));
+  const wt = trackTemp(path.join(main, "..", `${path.basename(main)}-wt`));
+  assert.equal(git(main, "worktree", "add", "-q", "-b", "w", wt).status, 0);
+  const env = { ...process.env, CLAUDE_CONFIG_ROOT: wt };
+  delete env.LIVE_VALUES_STORE;
+  const r = spawnSync(process.execPath, [SCRIPT, "--check", "--format=json"], { encoding: "utf8", env });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(rows(r)[0].result, "DRIFT", "the main store's 5 disagrees with the span's 6");
+});
