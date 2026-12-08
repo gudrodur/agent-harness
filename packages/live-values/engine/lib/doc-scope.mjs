@@ -63,17 +63,27 @@ export const LOCAL_TOOLS = new Set(["ls", "test", "grep", "node", "jq", "git", "
 // written to be read before the work and carrying the same kind of claim (a
 // lane's floor, a runner path); a repo without it sweeps exactly what it did
 // before.
+//
+// docs/ is walked to any depth because the tracked list liveScope adds accepts
+// docs/**/*.md: a shallow docs/*.md walk made a git-less tree (a `git archive`
+// export) scan only the top level, so a marker in docs/context/ reported UNUSED
+// ("registered but no doc shows it") when the truth was QUERY_FAILED (could not
+// check). A symlinked directory is not followed, matching the tracked list,
+// which lists a symlink as a link.
 export const collectFiles = (root) => {
   const files = [];
   for (const name of ["AGENTS.md", "CLAUDE.md", "MCP-ORGANIZATION.md", "HOOKS-ORGANIZATION.md", "SKILLS-ORGANIZATION.md", "SCRIPTS-ORGANIZATION.md"]) {
     if (existsSync(join(root, name))) files.push(join(root, name));
   }
-  const docs = join(root, "docs");
-  if (existsSync(docs)) {
-    for (const e of readdirSync(docs, { withFileTypes: true })) {
-      if (e.isFile() && e.name.endsWith(".md")) files.push(join(docs, e.name));
+  const walkDocs = (dir) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const abs = join(dir, e.name);
+      if (e.isDirectory()) walkDocs(abs);
+      else if (e.isFile() && e.name.endsWith(".md")) files.push(abs);
     }
-  }
+  };
+  const docs = join(root, "docs");
+  if (existsSync(docs)) walkDocs(docs);
   const seats = join(root, "seats");
   if (existsSync(seats)) {
     for (const e of readdirSync(seats, { withFileTypes: true })) {

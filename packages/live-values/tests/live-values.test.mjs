@@ -186,6 +186,21 @@ test("--snapshot: an int query that writes to stderr keeps the old value and exi
   assert.equal(JSON.parse(fs.readFileSync(storeOf(root), "utf8")).n.value, "7", "old value kept");
 });
 
+test("a git-less tree reads a marker in a nested doc: could-not-check, not UNUSED", () => {
+  // An exported tree (a review jail's `git archive`) has no .git, so liveScope
+  // walks the tree with collectFiles. A marker in docs/context/ must be found:
+  // before the recursive walk it reported UNUSED ("registered but no doc shows
+  // it") and the run exited 1, claiming a clean check of nothing.
+  const gitQuery = { nested: { run: "git rev-parse --verify refs/heads/no-such-branch", kind: "file", format: "text" } };
+  const root = sandbox({ doc: "", registry: gitQuery });
+  fs.mkdirSync(path.join(root, "docs", "context"), { recursive: true });
+  fs.writeFileSync(path.join(root, "docs", "context", "note.md"), `Also ${M("nested", "x")} here.\n`);
+  assert.equal(fs.existsSync(path.join(root, ".git")), false);
+  const r = cli(root, "--check", "--format=json");
+  assert.equal(r.status, 3, r.stdout + r.stderr);
+  assert.deepEqual(rows(r).map((x) => [x.result, x.name]), [["QUERY_FAILED", "nested"]]);
+});
+
 test("an unknown NAME is exit 1, and a registered name no doc shows is exit 1", () => {
   const unknown = sandbox({ doc: `We run ${M("nope", "3")} servers.\n` });
   assert.deepEqual(rows(cli(unknown, "--check", "--format=json")).map((r) => r.result), ["UNKNOWN", "UNUSED"]);

@@ -246,10 +246,26 @@ test("runCommand deadStages: exit 2+ on an earlier stage is dead; exit 1 and SIG
   assert.equal(runCommand("sh -c 'exit 2' | wc -w", { root: ".", timeoutMs: 5000 }).ok, true, "off unless asked");
 });
 
+// A git-less tree (a `git archive` export is what an offline review jail
+// uses) has no tracked list, so liveScope falls back to collectFiles alone.
+// That walk must reach docs/ at any depth, because the tracked path it stands
+// in for accepts docs/**/*.md: a shallow docs/*.md walk left docs/context/
+// and the rest out of the scan. A symlinked directory is not followed, as the
+// tracked list lists a symlink as a link.
+test("collectFiles walks docs/ at any depth, never following a symlinked directory", () => {
+  const dir = trackTemp(fs.mkdtempSync(path.join(os.tmpdir(), "doc-scope-docs-")));
+  const put = (p) => { fs.mkdirSync(path.dirname(path.join(dir, p)), { recursive: true }); fs.writeFileSync(path.join(dir, p), "x"); };
+  for (const p of ["docs/a.md", "docs/context/b.md", "docs/context/deep/c.md"]) put(p);
+  put("docs/context/skip.txt");
+  put("outside/o.md");
+  fs.symlinkSync(path.join(dir, "outside"), path.join(dir, "docs", "linked"));
+  assert.deepEqual(collectFiles(dir).map((f) => path.relative(dir, f)), ["docs/a.md", "docs/context/b.md", "docs/context/deep/c.md"]);
+});
+
 // A seat's standing brief is prose read before the work and carries the same
 // kind of claim as a doc (a lane's floor, a runner path), so it is in scope;
-// only the top level counts, the way docs/ is read, and a repo without seats/
-// sweeps exactly what it did before.
+// only the top level counts, and a repo without seats/ sweeps exactly what it
+// did before.
 test("collectFiles reads seats/*.md beside docs/*.md, and a repo without seats/ is unchanged", () => {
   const dir = trackTemp(fs.mkdtempSync(path.join(os.tmpdir(), "doc-scope-seats-")));
   fs.mkdirSync(path.join(dir, "docs"));

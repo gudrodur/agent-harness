@@ -1153,13 +1153,18 @@ var collectFiles = (root) => {
     if (existsSync(join(root, name)))
       files.push(join(root, name));
   }
-  const docs = join(root, "docs");
-  if (existsSync(docs)) {
-    for (const e of readdirSync(docs, { withFileTypes: true })) {
-      if (e.isFile() && e.name.endsWith(".md"))
-        files.push(join(docs, e.name));
+  const walkDocs = (dir) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const abs = join(dir, e.name);
+      if (e.isDirectory())
+        walkDocs(abs);
+      else if (e.isFile() && e.name.endsWith(".md"))
+        files.push(abs);
     }
-  }
+  };
+  const docs = join(root, "docs");
+  if (existsSync(docs))
+    walkDocs(docs);
   const seats = join(root, "seats");
   if (existsSync(seats)) {
     for (const e of readdirSync(seats, { withFileTypes: true })) {
