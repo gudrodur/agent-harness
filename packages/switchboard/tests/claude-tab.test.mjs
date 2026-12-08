@@ -35,6 +35,9 @@ before(async () => {
   cwd = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'cltab-cwd-')));
   brief = path.join(stateDir, 'brief.md');
   await fs.writeFile(brief, '# Brief\n');
+  // The operator's reseat rules, where the launcher's reseat prompt points.
+  await fs.mkdir(path.join(stateDir, 'skills', 'fleet', 'references'), { recursive: true });
+  await fs.writeFile(path.join(stateDir, 'skills', 'fleet', 'references', 'reseat-one-seat.md'), '# Reseat\n');
   projects = path.join(stateDir, 'projects');
   tdir = path.join(projects, cwd.replace(/[^A-Za-z0-9-]/g, '-'));
   config = path.join(stateDir, 'claude.json');
@@ -115,6 +118,9 @@ const tabEnv = (extraEnv = {}) => isolatedEnv({
         OPENCODE_TAB_DB: path.join(stateDir, 'no-opencode.db'),
         AGENT_SWITCHBOARD_DB: path.join(stateDir, 'switchboard.db'),
         AGENT_MAILBOX_KITTY: path.join(binDir, 'kitty'),
+        // The config root is the fixture dir, never the developer's own config dir:
+        // a file found there made the reseat tests pass locally and fail in CI.
+        AGENT_CONFIG_HOME: stateDir,
         ...extraEnv,
       });
 const tab = async (args, extraEnv = {}) => {
@@ -765,13 +771,13 @@ test('--reseat end to end: the prompt claims then retires, the launcher verifies
   await oldHolder();
   await newSeatTranscript();
   await seatActs();
-  const r = await tab(reseatArgs(), { AGENT_CONFIG_HOME: stateDir });
+  const r = await tab(reseatArgs());
   assert.equal(r.code, 0, r.err);
   const args = await fs.readFile(path.join(stateDir, 'launch-args'), 'utf8');
   assert.match(args, /--claim-role lead --take-over/);
   assert.match(args, new RegExp(`--retire ${OTHER_WID}`));
   assert.ok(
-    args.includes(path.join(stateDir, 'skills', 'seat-refresh-restart', 'references', 'reseat-one-seat.md')),
+    args.includes(path.join(stateDir, 'skills', 'fleet', 'references', 'reseat-one-seat.md')),
     'the reseat brief names the operator seat-reseat rules, under the config root',
   );
   assert.doesNotMatch(args, /AGENT_SEAT_ROLE/, 'the explicit takeover replaces the env claim');
@@ -779,6 +785,23 @@ test('--reseat end to end: the prompt claims then retires, the launcher verifies
   assert.match(await fs.readFile(path.join(stateDir, 'closed'), 'utf8'), new RegExp(`id:${OTHER_WID}`));
   const [row] = await handoverRows();
   assert.equal(row.taker_session, NEW_SESSION);
+});
+
+test('--reseat refuses before launching when the reseat rules file is missing', async () => {
+  await windows();
+  await oldHolder();
+  const rules = path.join(stateDir, 'skills', 'fleet', 'references', 'reseat-one-seat.md');
+  const saved = await fs.readFile(rules, 'utf8');
+  await fs.rm(rules);
+  await fs.rm(path.join(stateDir, 'launch-args'), { force: true });
+  try {
+    const r = await tab(reseatArgs());
+    assert.equal(r.code, 2, r.err);
+    assert.ok(r.err.includes(rules), `the refusal names the missing file: ${r.err}`);
+    await assert.rejects(fs.access(path.join(stateDir, 'launch-args')), 'no window was launched');
+  } finally {
+    await fs.writeFile(rules, saved);
+  }
 });
 
 test('--reseat exits 3 when the new seat never claims the role', async () => {
