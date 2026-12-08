@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { autogenMask, checkLocal, checkQuerySegments, collectFiles, runCommand } from "../../engine/lib/doc-scope.mjs";
+import { autogenMask, checkLocal, checkQuerySegments, collectFiles, liveScope, runCommand } from "../../engine/lib/doc-scope.mjs";
 import { trackTemp } from "./test-env.mjs";
 
 const mask = (text) => autogenMask(text.split("\n"));
@@ -200,6 +200,32 @@ test("liveScope adds a project's tracked agent docs, never untracked files, INDE
     assert.deepEqual(got, [".claude/skills/a/SKILL.md", "CLAUDE.md", "README.md", "docs/deep/nested.md"]);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// A tree with no .git (an exported tarball, a copied checkout) has no tracked
+// list, so liveScope walks the tree instead. That walk must reach docs/ at any
+// depth, which is what the tracked list covers: docs/context/, docs/ci/ and
+// docs/accounts/ hold most of the prose, and the shallow docs/*.md walk this
+// replaces left them out, so their markers reported UNUSED (registered but no
+// doc shows it) when the truth was QUERY_FAILED (could not check).
+test("the non-git fallback finds a nested doc", () => {
+  const root = trackTemp(fs.mkdtempSync(path.join(os.tmpdir(), "live-scope-nogit-")));
+  const put = (p, s = "x\n") => { fs.mkdirSync(path.dirname(path.join(root, p)), { recursive: true }); fs.writeFileSync(path.join(root, p), s); };
+  for (const p of ["AGENTS.md", "docs/a.md", "docs/context/x.md", "docs/ci/deep/y.md", "seats/one.md", "skills/s/SKILL.md", "skills/s/references/r.md"]) put(p);
+  put("outside/o.md");
+  fs.symlinkSync(path.join(root, "outside"), path.join(root, "docs", "linked"));
+  // Stop git at the temp root: no ambient repo above it can lend a tracked list.
+  const ceiling = process.env.GIT_CEILING_DIRECTORIES;
+  process.env.GIT_CEILING_DIRECTORIES = path.dirname(root);
+  try {
+    assert.equal(fs.existsSync(path.join(root, ".git")), false);
+    assert.deepEqual(liveScope(root).map((a) => path.relative(root, a)), [
+      "AGENTS.md", "docs/a.md", "docs/ci/deep/y.md", "docs/context/x.md", "seats/one.md", "skills/s/SKILL.md", "skills/s/references/r.md",
+    ]);
+  } finally {
+    if (ceiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+    else process.env.GIT_CEILING_DIRECTORIES = ceiling;
   }
 });
 
