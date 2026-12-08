@@ -1127,13 +1127,29 @@ var maskedCommand = { text: "", lines: new Map, starts: [0] };
 
 // engine/lib/doc-scope.mjs
 var PROJECT_DOC_RE = /^(?:(?:CLAUDE|AGENTS|README)\.md|docs\/.+\.md|(?:\.claude\/)?skills\/[^/]+\/SKILL\.md)$/;
+var docsAtAnyDepth = (root) => {
+  const out = [];
+  const walk = (dir) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const abs = join(dir, e.name);
+      if (e.isDirectory())
+        walk(abs);
+      else if (e.isFile() && e.name.endsWith(".md"))
+        out.push(abs);
+    }
+  };
+  const docs = join(root, "docs");
+  if (existsSync(docs))
+    walk(docs);
+  return out;
+};
 var liveScope = (root) => {
   const base = collectFiles(root);
   let tracked;
   try {
     tracked = execFileSync("git", ["-C", root, "ls-files", "-z"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 64 * 1024 * 1024 }).split("\x00");
   } catch {
-    return base;
+    return [...new Set([...base, ...docsAtAnyDepth(root)])].sort();
   }
   const inBase = new Set(base.map((abs) => relative(root, abs)));
   const out = [];

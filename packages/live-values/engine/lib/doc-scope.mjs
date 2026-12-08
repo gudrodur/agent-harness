@@ -31,15 +31,37 @@ import { commandStart, commandWord, shellWords, shellWordsDetailed, splitSegment
 // TRACKED files, so the hook judges exactly what CI will. Untracked scratch
 // docs are not the repo's prose, and git lists a symlink as a link, so a
 // skills symlink into a dependency directory is never followed. Outside a git
-// checkout it is collectFiles alone.
+// checkout it is collectFiles with docs/ walked to the same depth the tracked
+// list covers.
 const PROJECT_DOC_RE = /^(?:(?:CLAUDE|AGENTS|README)\.md|docs\/.+\.md|(?:\.claude\/)?skills\/[^/]+\/SKILL\.md)$/;
+
+// Every .md under docs/, at any depth, for the non-git fallback. The tracked
+// list covers docs/**/*.md, so falling back to collectFiles' shallow docs/*.md
+// walk dropped docs/context/, docs/ci/, docs/accounts/ and the rest from the
+// scan, and their markers reported UNUSED (registered but no doc shows it) when
+// the truth was QUERY_FAILED (could not check). A symlinked directory is not
+// followed and a symlink is not a doc, as in the tracked list.
+const docsAtAnyDepth = (root) => {
+  const out = [];
+  const walk = (dir) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const abs = join(dir, e.name);
+      if (e.isDirectory()) walk(abs);
+      else if (e.isFile() && e.name.endsWith(".md")) out.push(abs);
+    }
+  };
+  const docs = join(root, "docs");
+  if (existsSync(docs)) walk(docs);
+  return out;
+};
+
 export const liveScope = (root) => {
   const base = collectFiles(root);
   let tracked;
   try {
     tracked = execFileSync("git", ["-C", root, "ls-files", "-z"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 64 * 1024 * 1024 }).split("\0");
   } catch {
-    return base;
+    return [...new Set([...base, ...docsAtAnyDepth(root)])].sort();
   }
   const inBase = new Set(base.map((abs) => relative(root, abs)));
   const out = [];
