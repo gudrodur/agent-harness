@@ -24,8 +24,11 @@
 //
 // A body is text the gates do not judge, so an opener read where bash sees
 // none would hide every command after it. Each doubt therefore reads as no
-// opener, and a terminator is matched trimmed, so a body never runs past the
-// line bash ends it on. So every `name[` at a word start is read as a
+// opener, and a terminator is matched the way bash matches it: the line is the
+// delimiter exactly, or, for `<<-`, the delimiter with its leading tabs
+// stripped; inside a `$(…)` still open after the opener's line, it is the
+// delimiter followed by the `)` that closes the substitution. So a body never
+// runs past the line bash ends it on. Every `name[` at a word start is read as a
 // subscript, though bash reads one only in an assignment: after `declare`, or
 // as a plain argument, its heredoc stays visible to the gates.
 //
@@ -219,11 +222,18 @@ const scanLine = (line, stack, found, firstStartsWord) => {
         continue;
       }
       let k = j + 2;
-      if (line[k] === '-') k++;
+      let strip = false;
+      if (line[k] === '-') {
+        strip = true;
+        k++;
+      }
       while (line[k] === ' ' || line[k] === '\t') k++;
       const d = readDelimiter(line, k);
       if (d) {
-        found.push({ head: line, tag: d.tag, quoted: d.quoted });
+        // `sub` is the `$(…)` the opener sits in, if any: bash ends that body at
+        // the delimiter before the `)` that closes it (see endsBody).
+        const sub = stack[stack.length - 1].t === 'sub' ? stack[stack.length - 1] : null;
+        found.push({ head: line, tag: d.tag, quoted: d.quoted, strip, sub });
         j = d.end;
       } else j += 2;
     } else if (keywordAt(line, j, 'case', wordStart(j))) {
@@ -238,6 +248,21 @@ const scanLine = (line, stack, found, firstStartsWord) => {
     ends: !continued && isCommandContext(stack[stack.length - 1].t),
     nextStartsWord: !continued || n < 2 || WORD_END.test(line[n - 2]),
   };
+};
+
+// Whether `line` ends heredoc `h`'s body, as bash reads it. The line is the
+// delimiter exactly; `<<-` strips its leading tabs and nothing else, so a body
+// line indented with spaces (a markdown code block, say) never ends it. Inside
+// a `$(…)` still open after the opener's line, bash ends the body at the
+// delimiter followed by the `)` that closes the substitution: `b=$(cat <<'EOF'`
+// … `EOF)` runs the lines after it.
+const endsBody = (line, h) => {
+  const text = h.strip ? line.replace(/^\t+/, '') : line;
+  if (text === h.tag) return true;
+  if (!h.sub || !text.startsWith(h.tag)) return false;
+  let k = h.tag.length;
+  while (text[k] === ' ' || text[k] === '\t') k++;
+  return text[k] === ')';
 };
 
 // Every heredoc in the command, in order: { head, tag, quoted, from, to },
@@ -256,8 +281,12 @@ const scanHeredocs = (lines) => {
     i++;
     if (!ends || found.length === 0) continue;
     for (const h of found) {
+      // The `)` form holds only while the substitution that opened the heredoc
+      // is still open. One that closed on the opener line reads the body after
+      // the outer line, and ends it at the bare delimiter.
+      h.sub = h.sub !== null && stack.includes(h.sub);
       const from = i;
-      while (i < lines.length && lines[i].trim() !== h.tag) i++;
+      while (i < lines.length && !endsBody(lines[i], h)) i++;
       out.push({ head: h.head, tag: h.tag, quoted: h.quoted, from, to: i });
       if (i < lines.length) i++;
     }
@@ -1102,12 +1131,53 @@ export const heredocBodies = (command) => {
 // and backslash escapes, and treats an unquoted `#` as a comment to end of
 // line. Anything it cannot decide it calls "not a command", because the bias of
 // every gate using it is toward allowing.
+//
+// Heredoc bodies are DATA, not code, and the walk has to skip them or an
+// apostrophe inside one opens a string that never closes and hides every
+// command after it: `cat > /tmp/a.md <<'EOF'` with `it's here` in the body made
+// `gh issue create` invisible, so the issue-title gate allowed any title
+// (#4136, the shape of #4115, #4118 and #4119). Mask the body and terminator
+// lines in place — same length, newlines kept — so a caller's character
+// indexes still line up, and walk only what the shell runs.
+let maskedFrom = null;
+let maskedCommand = { text: '', lines: new Set(), starts: [0] };
+const maskHeredocBodies = (command) => {
+  if (command === maskedFrom) return maskedCommand;
+  const lines = command.split('\n');
+  const bodies = scanHeredocs(lines);
+  const maskedLines = new Set();
+  let text = command;
+  if (bodies.length) {
+    const blanked = lines.slice();
+    for (const h of bodies) {
+      // The terminator is part of the construct too, and masking it costs
+      // nothing; an unclosed body (`to` past the end) blanks to the end.
+      for (let i = h.from; i <= Math.min(h.to, blanked.length - 1); i += 1) {
+        blanked[i] = ' '.repeat(blanked[i].length);
+        maskedLines.add(i);
+      }
+    }
+    text = blanked.join('\n');
+  }
+  // Line starts, so an index's line is a lookup rather than a second walk.
+  const starts = [0];
+  for (let i = 0; i < text.length; i += 1) if (text[i] === '\n') starts.push(i + 1);
+  maskedFrom = command;
+  maskedCommand = { text, lines: maskedLines, starts };
+  return maskedCommand;
+};
+
 export const atCommandPosition = (command, index) => {
+  const source = String(command ?? '');
+  // No `<<` means no heredoc: skip the split, the scan and the line table, and
+  // pay only the one native pass `includes` is (the `#2910` shape).
+  const masked = source.includes('<<') ? maskHeredocBodies(source) : null;
+  const text = masked ? masked.text : source;
   let single = false;
   let double = false;
   let comment = false;
   for (let i = 0; i < index; i += 1) {
-    const c = command[i];
+    const c = text[i];
     if (comment) {
       if (c === '\n') comment = false;
       continue;
@@ -1118,8 +1188,14 @@ export const atCommandPosition = (command, index) => {
     }
     if (c === "'" && !double) single = !single;
     else if (c === '"' && !single) double = !double;
-    else if (c === '#' && !single && !double && (i === 0 || /\s/.test(command[i - 1]))) comment = true;
+    else if (c === '#' && !single && !double && (i === 0 || /\s/.test(text[i - 1]))) comment = true;
   }
+  if (!masked) return !single && !double && !comment;
+  // A match inside a masked body is prose, whatever the walk makes of it: without this a heredoc that
+  // spells out a command would still read as one (the `#545 row 2` shape, now decided here too).
+  let line = 0;
+  while (line + 1 < masked.starts.length && masked.starts[line + 1] <= index) line += 1;
+  if (masked.lines.has(line)) return false;
   return !single && !double && !comment;
 };
 

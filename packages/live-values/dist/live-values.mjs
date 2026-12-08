@@ -225,13 +225,17 @@ var scanLine = (line, stack, found, firstStartsWord) => {
         continue;
       }
       let k = j + 2;
-      if (line[k] === "-")
+      let strip = false;
+      if (line[k] === "-") {
+        strip = true;
         k++;
+      }
       while (line[k] === " " || line[k] === "\t")
         k++;
       const d = readDelimiter(line, k);
       if (d) {
-        found.push({ head: line, tag: d.tag, quoted: d.quoted });
+        const sub = stack[stack.length - 1].t === "sub" ? stack[stack.length - 1] : null;
+        found.push({ head: line, tag: d.tag, quoted: d.quoted, strip, sub });
         j = d.end;
       } else
         j += 2;
@@ -249,6 +253,17 @@ var scanLine = (line, stack, found, firstStartsWord) => {
     nextStartsWord: !continued || n < 2 || WORD_END.test(line[n - 2])
   };
 };
+var endsBody = (line, h) => {
+  const text = h.strip ? line.replace(/^\t+/, "") : line;
+  if (text === h.tag)
+    return true;
+  if (!h.sub || !text.startsWith(h.tag))
+    return false;
+  let k = h.tag.length;
+  while (text[k] === " " || text[k] === "\t")
+    k++;
+  return text[k] === ")";
+};
 var scanHeredocs = (lines) => {
   const out = [];
   const stack = [{ t: "top", cases: 0 }];
@@ -262,8 +277,9 @@ var scanHeredocs = (lines) => {
     if (!ends || found.length === 0)
       continue;
     for (const h of found) {
+      h.sub = h.sub !== null && stack.includes(h.sub);
       const from = i;
-      while (i < lines.length && lines[i].trim() !== h.tag)
+      while (i < lines.length && !endsBody(lines[i], h))
         i++;
       out.push({ head: h.head, tag: h.tag, quoted: h.quoted, from, to: i });
       if (i < lines.length)
@@ -973,6 +989,7 @@ var commandWord = (words) => {
   const { index } = commandStart(words);
   return index < 0 ? "" : words[index].replace(OPENERS_RE, "");
 };
+var maskedCommand = { text: "", lines: new Set, starts: [0] };
 
 // engine/lib/doc-scope.mjs
 var PROJECT_DOC_RE = /^(?:(?:CLAUDE|AGENTS|README)\.md|docs\/.+\.md|(?:\.claude\/)?skills\/[^/]+\/SKILL\.md)$/;
