@@ -755,7 +755,7 @@ const atCreate = (command) => atCommandPosition(command, command.indexOf("gh iss
 // nothing closed, so the create after the heredoc read as "inside a string" and
 // the issue-title gate allowed any title (#4115, #4118, #4119 reached GitHub).
 test("#4136: an apostrophe in a quoted heredoc body does not hide the command after it", () => {
-  const command = `cat > /tmp/a.md <<'EOF'\nit's here\nEOF\ngh issue create -R gudrodur/agent-config --title "guard: x y" --body-file /tmp/a.md`;
+  const command = `cat > /tmp/a.md <<'EOF'\nit's here\nEOF\ngh issue create -R owner/repo --title "guard: x y" --body-file /tmp/a.md`;
   assert.equal(atCreate(command), true);
   assert.equal(matchesAtCommandPosition(command, CREATE), true);
 });
