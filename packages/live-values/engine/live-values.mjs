@@ -67,7 +67,7 @@
 
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { isMainModule } from "./lib/cli-entry.mjs";
 import { resolveRoot } from "./lib/config-root.mjs";
 import { autogenMask, checkQuerySegments, LOCAL_TOOLS, liveScope, runCommand } from "./lib/doc-scope.mjs";
@@ -79,24 +79,29 @@ export const STORE_ENV = "LIVE_VALUES_STORE";
 // AGENT_CONFIG_HOME aliases, then the checkout holding this file. See
 // lib/config-root.mjs for the order.
 export const rootOf = (metaUrl) => resolveRoot(metaUrl ?? import.meta.url);
-export const storePath = (root) => process.env[STORE_ENV] || join(root, "data", "live-snapshots.json");
-// The store a CHECK reads. The store is gitignored, so a linked worktree has
-// none of its own: when it is missing there, read the main checkout's (the
-// parent of the shared git dir) rather than judging every span by its date.
-// Writes keep going to storePath, the tree's own.
-const readStorePath = (root) => {
-  const own = storePath(root);
-  if (process.env[STORE_ENV] || existsSync(own)) return own;
+export const storePath = (root) => {
+  const pinned = process.env[STORE_ENV];
+  if (pinned) return pinned;
+  const own = join(root, "data", "live-snapshots.json");
+  if (existsSync(own)) return own;
+  // The store is gitignored, so a linked worktree has none of its own. The one
+  // store is the main checkout's, the parent of the shared git dir (git's
+  // common dir is `<main>/.git`). The main checkout itself resolves to `own`
+  // here, and a missing git, a directory outside a repository or a failed
+  // spawn keeps `own` too, silently.
   try {
-    const common = execFileSync("git", ["-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir"], {
+    const out = execFileSync("git", ["-C", root, "rev-parse", "--git-common-dir"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 5000,
     }).trim();
-    const shared = join(dirname(common), "data", "live-snapshots.json");
-    if (common && shared !== own && existsSync(shared)) return shared;
+    if (out) {
+      const common = isAbsolute(out) ? out : resolve(root, out);
+      const shared = join(dirname(common), "data", "live-snapshots.json");
+      if (shared !== own && existsSync(shared)) return shared;
+    }
   } catch {
-    // not a git tree: the own path stays
+    // not a git tree: the tree's own path stays
   }
   return own;
 };
@@ -255,7 +260,7 @@ const resolveFileValues = (names, entries, { root, timeoutMs }) => {
 // The store as { entries } when present, { entries: null } when absent (CI),
 // { error } when unreadable.
 const loadStore = (root) => {
-  const p = readStorePath(root);
+  const p = storePath(root);
   if (!existsSync(p)) return { entries: null };
   try {
     return { entries: JSON.parse(readFileSync(p, "utf8")) };

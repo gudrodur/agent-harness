@@ -26,7 +26,7 @@ commit here, so a commit or a PR must not fail on it.
 
 ## This repo checks itself
 
-The engine is <!-- live:engine-lines -->2619<!-- /live --> lines in `engine/`,
+The engine is <!-- live:engine-lines -->2624<!-- /live --> lines in `engine/`,
 covered by <!-- live:test-files -->7<!-- /live --> test files under `tests/`.
 CI runs `node dist/live-values.mjs --check` over this repo's docs on every push.
 
@@ -57,7 +57,10 @@ engine header (`node dist/live-values.mjs --help` here; `node scripts/live-value
 | `LIVE_VALUES_TIMEOUT_MS` | `10000` | Per-query timeout for `--check` / `--write` / `--hook` |
 | `LIVE_VALUES_SNAPSHOT_TIMEOUT_MS` | `60000` | Per-query timeout for `--snapshot` |
 
-Unset means "the repo I'm in". `kind: file` entries never touch the store;
+Unset means "the repo I'm in". The store is gitignored, so a linked worktree has
+none of its own: it uses the one the main checkout owns (reads it, and
+`--snapshot` writes it there, never a second store in the worktree).
+`kind: file` entries never touch the store;
 `kind: snapshot` entries need a scheduled daily `--snapshot` run wherever the
 store lives (`--store-health` reports whether it is being kept).
 
