@@ -138,7 +138,7 @@ agent-send.mjs --who [--json]               # live seats: window, session, cwd, 
 
 # Open a titled tab with its brief and confirm it started (exit 2 means no terminal remote control): --model is required, and a session on another model closes the tab (exit 3).
 # Both launchers share --list (the tabs this machine launched) and --close <window-id> (refuses a window it did not launch).
-opencode-tab.sh --title "opencode: <what this is>" --brief /abs/brief.md --model PROVIDER/NAME[#VARIANT] [--out /abs/out.md] [--cwd /abs/repo] [--slot-override "<reason>"] [--server URL] [--role NAME --agent TYPE] [--no-probe]   # probes the model first; --server opens the tab on a shared opencode server; --role claims a seat role and --agent starts on that role agent
+opencode-tab.sh --title "opencode: <what this is>" --brief /abs/brief.md --model PROVIDER/NAME[#VARIANT] [--out /abs/out.md] [--cwd /abs/repo] [--seat-name "<name>"] [--slot-override "<reason>"] [--server URL] [--role NAME --agent TYPE] [--no-probe]   # probes the model first; --server opens the tab on a shared opencode server; --role claims a seat role and --agent starts on that role agent; --seat-name names the session in a session list (default: --title without its "opencode: " prefix), while --title keeps naming the tab
 claude-tab.sh --title "claude: <what this is>" --brief /abs/brief.md --model opus|sonnet|haiku|fable|claude-ID [--rc [NAME]] [--out /abs/out.md] [--cwd /abs/repo] [--slot-override "<reason>"]
 claude-tab.sh --resume <session-id> --title "claude: <name>" --model ... [--rc [NAME]] [--brief /abs/brief.md]   # reopen a session as a seat, proven past the old rows
 

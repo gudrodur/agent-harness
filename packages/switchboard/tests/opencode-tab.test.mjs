@@ -18,6 +18,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { isolatedEnv } from './helpers/isolate-env.mjs';
+import { startStubServer, writeRegistry } from './helpers/opencode-stub.mjs';
 
 const run = promisify(execFile);
 const SCRIPT = fileURLToPath(new URL('../bin/opencode-tab.sh', import.meta.url));
@@ -546,6 +547,69 @@ test('--server takes a http(s) URL: a bare word is refused', async () => {
   assert.equal(r.code, 1);
   assert.match(r.err, /--server takes a http\(s\) URL/);
   assert.equal(await exists('launch-args'), false);
+});
+
+// ---- the session's name in the phone's list, which --title never set ----
+//
+// The tab title and the session title are different fields: `--title` names the
+// kitty tab, and opencode derives the session's own title from the brief's first
+// line, so every seat started from the same brief read as that brief in the
+// phone's session list. After the launch proves SESSION the launcher names the
+// session too, through lib/opencode-server.mjs' requestJson, and a refusal
+// there is reported without failing a launch that is already running.
+
+const withStubbedServer = async (opts, fn) => {
+  const stub = await startStubServer(opts);
+  const reg = writeRegistry(stateDir, stub.port, stub.password, { file: path.join(stateDir, `registry-${stub.port}.json`) });
+  try {
+    await fn(stub, reg);
+  } finally {
+    await stub.close();
+    await fs.rm(reg, { force: true });
+  }
+};
+
+test('the proved session is named after --title without its prefix when --seat-name is absent', async () => {
+  await beacon(WID);
+  addSession('ses_new', MODEL);
+  await withStubbedServer({}, async (stub, reg) => {
+    const r = await tab(full(), { AGENT_SWITCHBOARD_OPENCODE_SERVICE: reg });
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stub.state.patches.length, 1, 'exactly one PATCH, to the session the launch proved');
+    assert.equal(stub.state.patches[0].sessionId, 'ses_new');
+    assert.equal(stub.state.patches[0].body.title, 'test');
+  });
+});
+
+test('an explicit --seat-name names the session, and --title keeps naming the tab', async () => {
+  const seat = 'wN: deepseek · role · scope';
+  await beacon(WID);
+  addSession('ses_named', MODEL);
+  await withStubbedServer({}, async (stub, reg) => {
+    const r = await tab([...full(), '--seat-name', seat], { AGENT_SWITCHBOARD_OPENCODE_SERVICE: reg });
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stub.state.patches.length, 1);
+    assert.equal(stub.state.patches[0].sessionId, 'ses_named');
+    assert.equal(stub.state.patches[0].body.title, seat);
+    // The tab is unchanged: --title still names the kitty tab and the ledger row.
+    assert.match(await fs.readFile(path.join(stateDir, 'launch-args'), 'utf8'), /^--tab-title\nopencode: test$/m);
+    const row = await fs.readFile(path.join(stateDir, 'opencode-tab-launched.' + os.userInfo().uid), 'utf8');
+    assert.equal(row, `${WID} ${process.pid} @test-launcher opencode: test\n`);
+  });
+});
+
+test('a refused rename leaves a good launch at exit 0, naming the session and the reason', async () => {
+  await beacon(WID);
+  addSession('ses_new', MODEL);
+  await withStubbedServer({ patchStatus: 500 }, async (stub, reg) => {
+    const r = await tab(full(), { AGENT_SWITCHBOARD_OPENCODE_SERVICE: reg });
+    assert.equal(r.code, 0, 'the session is running and usable');
+    assert.match(r.out, /^SESSION=ses_new$/m);
+    assert.equal(stub.state.patches.length, 1);
+    assert.match(r.err, /could not name session ses_new/);
+    assert.match(r.err, /500/);
+    assert.equal(await exists('closed'), false, 'the tab is left open');
+  });
 });
 
 // The one-slot gate reads kitty fresh and treats "no answer" as a refusal.

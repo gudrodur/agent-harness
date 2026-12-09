@@ -41,10 +41,14 @@ export const startStubServer = async ({
   // The answer to a drain's combined POST, so a test can make the drain fail
   // while a plain prompt would succeed.
   drainStatus = 200,
+  // The answer to the session-title PATCH: the launcher names the session it
+  // just proved, and a refusal there must leave the launch standing.
+  patchStatus = 200,
 } = {}) => {
   const state = {
     requests: [],
     prompts: [],
+    patches: [],
     reads: [],
     inboxReads: [],
     inboxItems: [...inboxItems],
@@ -110,6 +114,20 @@ export const startStubServer = async ({
       const item = { id, sessionID: prompt[1], type: 'user', delivery: body?.delivery ?? 'steer', time: { created: Date.now() }, payload: { text: body?.text ?? '' } };
       if (inbox) state.inboxItems.push(item);
       json(res, 200, { data: item });
+      return;
+    }
+    // The session's own record: PATCH /api/session/<id> {title} is how the tab
+    // launcher names a session after it proved it started, so the phone's
+    // session list reads the seat's name instead of opencode's brief-derived
+    // one. Recorded with its body, because the name is the whole point.
+    const rename = /^\/api\/session\/([^/]+)$/.exec(p);
+    if (rename && method === 'PATCH') {
+      state.patches.push({ sessionId: rename[1], body });
+      if (patchStatus !== 200) {
+        json(res, patchStatus, { message: 'the session could not be renamed' });
+        return;
+      }
+      json(res, 200, { data: { id: rename[1], title: body?.title ?? null } });
       return;
     }
     // The session's inbox: where an accepted prompt lives until the agent
