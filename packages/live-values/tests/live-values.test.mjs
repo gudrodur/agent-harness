@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { trackTemp } from "./lib/test-env.mjs";
+import { isolatedChildEnv, trackTemp } from "./lib/test-env.mjs";
 import { checkFileQuery, scanFile, storeHealth } from "../engine/live-values.mjs";
 
 const SCRIPT = fileURLToPath(new URL("../engine/live-values.mjs", import.meta.url));
@@ -468,23 +468,78 @@ test("--refresh-world is one mode, and source must be repo or world", () => {
   assert.equal(cli(ok, "--check").status, 0);
 });
 
+// ---- a linked worktree shares the main checkout's store --------------------
 // Retro row 57: data/live-snapshots.json is gitignored, so a linked worktree has
-// no store of its own and judged every snapshot span by its date alone, while
-// --check in the main checkout read the real store. A worktree with no store
-// reads the main checkout's.
-test("a linked worktree with no store reads the main checkout's store", () => {
+// no store of its own. The one store is the main checkout's: every worktree reads
+// it and the scheduled --snapshot writes it there, never a second copy in the
+// worktree (which would then shadow the main store for that tree).
+const UNITS = { units: { run: "printf 5", kind: "snapshot", format: "int", maxAgeDays: 7 } };
+const unitsDoc = (span) => `We see ${M("units", span)} units.\n`;
+
+/** A committed repo with a snapshot store and a linked worktree of it. */
+const linkedWorktree = ({ store = { units: { value: "5", measuredAt: ago(1) } } } = {}) => {
   const git = (cwd, ...args) => spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, encoding: "utf8" });
-  const main = sandbox({ doc: hostDoc(`6 (measured ${day(ago(0))})`), registry: HOST });
+  const main = sandbox({ doc: unitsDoc("5"), registry: UNITS });
   assert.equal(git(main, "init", "-q", "-b", "main").status, 0);
   assert.equal(git(main, "add", "AGENTS.md", "live-values.json").status, 0);
   assert.equal(git(main, "commit", "-q", "-m", "x").status, 0);
-  fs.mkdirSync(path.join(main, "data"));
-  fs.writeFileSync(path.join(main, "data", "live-snapshots.json"), JSON.stringify({ host: { value: "5", measuredAt: ago(0) } }));
+  const storeFile = path.join(main, "data", "live-snapshots.json");
+  if (store) {
+    fs.mkdirSync(path.dirname(storeFile));
+    fs.writeFileSync(storeFile, JSON.stringify(store));
+  }
   const wt = trackTemp(path.join(main, "..", `${path.basename(main)}-wt`));
   assert.equal(git(main, "worktree", "add", "-q", "-b", "w", wt).status, 0);
-  const env = { ...process.env, CLAUDE_CONFIG_ROOT: wt };
-  delete env.LIVE_VALUES_STORE;
-  const r = spawnSync(process.execPath, [SCRIPT, "--check", "--format=json"], { encoding: "utf8", env });
-  assert.equal(r.status, 1, r.stdout + r.stderr);
-  assert.equal(rows(r)[0].result, "DRIFT", "the main store's 5 disagrees with the span's 6");
+  // No store/root pins: the worktree resolves its own store, as a hook would.
+  const env = isolatedChildEnv(null, { CLAUDE_CONFIG_ROOT: wt });
+  const run = (...args) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: "utf8", env });
+  return { main, wt, storeFile, run, own: path.join(wt, "data", "live-snapshots.json") };
+};
+
+test("a linked worktree reads the main checkout's snapshot store", () => {
+  const measured = ago(1);
+  const { wt, storeFile, run, own } = linkedWorktree({ store: { units: { value: "5", measuredAt: measured } } });
+
+  // The engine names the store it used: the main checkout's, not the worktree's.
+  const health = run("--store-health", "--format=json");
+  assert.equal(JSON.parse(health.stdout).store, storeFile, health.stdout);
+
+  // The undated span is judged against that store: its value and its date.
+  const check = run("--check", "--format=json");
+  assert.equal(rows(check)[0].result, "DRIFT", "without the store the span is MALFORMED");
+  assert.equal(rows(check)[0].expected, `5 (measured ${day(measured)})`);
+  assert.equal(run("--write").status, 0);
+  assert.equal(fs.readFileSync(path.join(wt, "AGENTS.md"), "utf8"), unitsDoc(`5 (measured ${day(measured)})`));
+  assert.equal(run("--check").status, 0);
+  assert.equal(fs.existsSync(own), false, "a read created a store in the worktree");
+});
+
+test("--snapshot in a linked worktree writes the main checkout's store, not a second one", () => {
+  const { storeFile, run, own } = linkedWorktree();
+  const before = JSON.parse(fs.readFileSync(storeFile, "utf8")).units.measuredAt;
+  assert.equal(run("--snapshot").status, 0);
+  assert.equal(fs.existsSync(own), false, "--snapshot created a second store in the worktree");
+  const after = JSON.parse(fs.readFileSync(storeFile, "utf8")).units;
+  assert.notEqual(after.measuredAt, before, "--snapshot did not refresh the main store");
+  assert.equal(after.measuredAt.slice(0, 10), day(ago(0)));
+});
+
+test("with the main store absent, a linked worktree keeps the no-store behaviour", () => {
+  const { wt, run, own } = linkedWorktree({ store: null });
+  assert.equal(JSON.parse(run("--store-health", "--format=json").stdout).store, own);
+  const prev = process.env.LIVE_VALUES_STORE;
+  delete process.env.LIVE_VALUES_STORE;
+  try {
+    const problems = storeHealth({ root: wt, timerEnabled: () => true });
+    assert.equal(problems.length, 1);
+    assert.ok(problems[0].includes(`no snapshot store at ${own}`), problems[0]);
+  } finally {
+    if (prev !== undefined) process.env.LIVE_VALUES_STORE = prev;
+  }
+  // No store: the dated-span rule applies, and nothing throws.
+  const check = run("--check", "--format=json");
+  assert.equal(check.status, 1, check.stdout + check.stderr);
+  assert.equal(rows(check)[0].result, "MALFORMED");
+  assert.doesNotMatch(check.stderr, /could not check/);
+  assert.equal(fs.existsSync(own), false);
 });

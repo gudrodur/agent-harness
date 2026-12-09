@@ -7,7 +7,7 @@
 // engine/live-values.mjs
 import { execFileSync as execFileSync2 } from "node:child_process";
 import { existsSync as existsSync2, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join as join2, relative as relative2 } from "node:path";
+import { dirname, isAbsolute, join as join2, relative as relative2, resolve as resolve2 } from "node:path";
 
 // engine/lib/cli-entry.mjs
 import fs from "node:fs";
@@ -1371,20 +1371,25 @@ ${r.stderr ?? ""}`
 var REGISTRY_FILE = "live-values.json";
 var STORE_ENV = "LIVE_VALUES_STORE";
 var rootOf = (metaUrl) => resolveRoot(metaUrl ?? import.meta.url);
-var storePath = (root) => process.env[STORE_ENV] || join2(root, "data", "live-snapshots.json");
-var readStorePath = (root) => {
-  const own = storePath(root);
-  if (process.env[STORE_ENV] || existsSync2(own))
+var storePath = (root) => {
+  const pinned = process.env[STORE_ENV];
+  if (pinned)
+    return pinned;
+  const own = join2(root, "data", "live-snapshots.json");
+  if (existsSync2(own))
     return own;
   try {
-    const common = execFileSync2("git", ["-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir"], {
+    const out = execFileSync2("git", ["-C", root, "rev-parse", "--git-common-dir"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 5000
     }).trim();
-    const shared = join2(dirname(common), "data", "live-snapshots.json");
-    if (common && shared !== own && existsSync2(shared))
-      return shared;
+    if (out) {
+      const common = isAbsolute(out) ? out : resolve2(root, out);
+      const shared = join2(dirname(common), "data", "live-snapshots.json");
+      if (shared !== own && existsSync2(shared))
+        return shared;
+    }
   } catch {}
   return own;
 };
@@ -1544,7 +1549,7 @@ var resolveFileValues = (names, entries, { root, timeoutMs }) => {
   return out;
 };
 var loadStore = (root) => {
-  const p = readStorePath(root);
+  const p = storePath(root);
   if (!existsSync2(p))
     return { entries: null };
   try {
