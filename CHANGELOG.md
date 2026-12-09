@@ -15,6 +15,7 @@ All notable changes to the agent-harness workspace are documented here. The form
   - Busy detection: added busy-window detection preventing typing into a seat displaying the busy marker or mailbox-only seats.
   - Piped output: flushed stdout before exit to prevent truncation of piped output at 64 KiB.
   - Fallback messaging: pointed Claude Code callers at SendMessage when kitty remote control is unavailable.
+  - `opencode-tab.sh --role NAME --agent TYPE`: a role seat starts with `AGENT_SEAT_ROLE=NAME` in the window's launch env, so its first prompt claims the role, and on the generated role agent (`mini --agent TYPE`), the OpenCode counterpart of `claude-tab.sh --role` and `--agent`. Both names pass the role-id gate before the launch (`docs/seat-roles.md`).
 - `packages/live-values`:
   - Cleaned build header: removed repository URL / slug from generated bundle header (`dist/live-values.mjs`) and added `tests/build-header.test.mjs`.
 
