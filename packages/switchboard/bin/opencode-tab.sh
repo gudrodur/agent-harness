@@ -20,6 +20,14 @@
 #                  --model that must answer, so a provider that returns 402 or
 #                  hangs is refused before a tab opens (OPENCODE_TAB_PROBE_TIMEOUT
 #                  seconds, default 60). It costs a few tokens and a few seconds.
+#   --role NAME    start the session with AGENT_SEAT_ROLE=NAME in its environment:
+#                  its first prompt claims the seat role, so mail for `--to
+#                  role:NAME` reaches this session (the same contract as
+#                  claude-tab.sh --role).
+#   --agent NAME   start opencode on that agent (`mini --agent NAME`): the
+#                  generated role file a standing seat's system prompt comes
+#                  from. The caller resolves the role to an agent id; this
+#                  launcher passes it through.
 #
 # Exit codes, the same table as claude-tab.sh:
 #   0  launched AND proven: a new opencode session in --cwd on --model, and a
@@ -136,7 +144,7 @@ case "${1:-}" in
     exit 0 ;;
 esac
 
-TITLE=""; BRIEF=""; OUT=""; MODEL=""; CWD="$PWD"; SLOT_OVERRIDE=""; SERVER=""; PROBE=1
+TITLE=""; BRIEF=""; OUT=""; MODEL=""; CWD="$PWD"; SLOT_OVERRIDE=""; SERVER=""; PROBE=1; ROLE=""; AGENT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --title) TITLE="${2:-}"; shift 2 ;;
@@ -145,6 +153,8 @@ while [ $# -gt 0 ]; do
     --model|-m) MODEL="${2:-}"; shift 2 ;;
     --cwd) CWD="${2:-}"; shift 2 ;;
     --server) SERVER="${2:-}"; shift 2 ;;
+    --role) ROLE="${2:-}"; shift 2 ;;
+    --agent) AGENT="${2:-}"; shift 2 ;;
     --no-probe) PROBE=0; shift ;;
     --slot-override) SLOT_OVERRIDE="${2:-}"; shift 2 ;;
     *) die "unknown argument: $1 (see --help)" ;;
@@ -154,6 +164,12 @@ done
 [ -n "$TITLE" ] || die "--title is required"
 [ -n "$MODEL" ] || die "--model is required: a tab on the account default is the run nobody chose"
 case "$MODEL" in */*) ;; *) die "--model takes PROVIDER/NAME, got: $MODEL" ;; esac
+# The same role-id gate as claude-tab.sh; an agent id is a generated file stem, also lower case.
+for pair in "role:$ROLE" "agent:$AGENT"; do
+  what=${pair%%:*}; name=${pair#*:}
+  [ -z "$name" ] || printf '%s' "$name" | grep -Eq '^[a-z0-9][a-z0-9-]{0,63}$' \
+    || die "--$what must match [a-z0-9][a-z0-9-]{0,63}, got: '$name'"
+done
 [ -n "$BRIEF" ] || die "--brief is required"
 case "$BRIEF" in /*) ;; *) die "--brief must be absolute (it resolves against the tab's cwd): $BRIEF" ;; esac
 [ -r "$BRIEF" ] || die "--brief not readable: $BRIEF"
@@ -271,9 +287,14 @@ case "${KITTY_WINDOW_ID:-}" in
   ""|*[!0-9]*) ;;
   *) ENV_ARGS+=(--env "AGENT_DISPATCHED_BY=$KITTY_WINDOW_ID") ;;
 esac
+# --role: the switchboard role the tab's first prompt claims, as claude-tab.sh does it.
+[ -n "$ROLE" ] && ENV_ARGS+=(--env "AGENT_SEAT_ROLE=$ROLE")
 START_MS=$(( $(date +%s) * 1000 ))
+LAUNCH_ARGS=(mini "${ATTACH[@]}" --model "$MODEL")
+[ -n "$AGENT" ] && LAUNCH_ARGS+=(--agent "$AGENT")
+LAUNCH_ARGS+=(--prompt "$MSG")
 WID=$(kitty @ launch --type=tab --tab-title "$TITLE" --cwd "$CWD" "${ENV_ARGS[@]}" \
-        "$LAUNCH" mini "${ATTACH[@]}" --model "$MODEL" --prompt "$MSG" 2>/dev/null)
+        "$LAUNCH" "${LAUNCH_ARGS[@]}" 2>/dev/null)
 case "$WID" in *[!0-9]*|"") die "kitty @ launch did not return a plain window id, got: '$WID'" ;; esac
 # The window's pid, read fresh and retried while kitty does not answer; every
 # later liveness check is a signal 0 to it, which asks kitty nothing. A kitty

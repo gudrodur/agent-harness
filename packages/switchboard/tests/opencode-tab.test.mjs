@@ -252,6 +252,27 @@ test('no AGENT_DISPATCHED_BY when the launcher has no numeric KITTY_WINDOW_ID', 
   }
 });
 
+// A role seat starts on its role agent, as a Claude seat starts with --agent: --role is the
+// switchboard claim (AGENT_SEAT_ROLE in the window env) and --agent is what `mini` loads.
+test('--role sets AGENT_SEAT_ROLE in the window env and --agent reaches mini', async () => {
+  await beacon(WID);
+  addSession('ses_role', MODEL);
+  const r = await tab([...full(), '--role', 'test-role', '--agent', 'overseer']);
+  assert.equal(r.code, 0, r.err);
+  const args = await fs.readFile(path.join(stateDir, 'launch-args'), 'utf8');
+  assert.match(args, /^--env\nAGENT_SEAT_ROLE=test-role$/m);
+  assert.match(args, /^--agent\noverseer$/m);
+});
+
+test('a malformed --role or --agent is refused before the launch', async () => {
+  for (const extra of [['--role', 'Bad Role'], ['--agent', 'Bad/Role']]) {
+    const r = await tab([...full(), ...extra]);
+    assert.equal(r.code, 1, extra.join(' '));
+    assert.match(r.err, /must match \[a-z0-9\]/);
+    assert.equal(await exists('launch-args'), false);
+  }
+});
+
 test('reads session_v2, the store opencode v2.0.29+ writes and the shared resolver reads', async () => {
   await beacon(WID);
   addSession('ses_v2_new', MODEL);
