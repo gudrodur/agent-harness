@@ -6,7 +6,8 @@
 # Usage:
 #   opencode-tab.sh --title "opencode: <what this is>" --brief /abs/brief.md \
 #                   --model PROVIDER/NAME[#VARIANT] [--out /abs/out.md] [--cwd /abs/repo]
-#                   [--slot-override "<reason>"] [--server URL] [--no-probe]
+#                   [--seat-name "<name>"] [--slot-override "<reason>"]
+#                   [--server URL] [--no-probe]
 #   opencode-tab.sh --list | --close <window-id>     (lib/tab-ledger.sh, shared with claude-tab.sh;
 #                                                     --close also drops that window's beacon)
 #   opencode-tab.sh --help | -h
@@ -28,11 +29,23 @@
 #                  generated role file a standing seat's system prompt comes
 #                  from. The caller resolves the role to an agent id; this
 #                  launcher passes it through.
+#   --seat-name NAME
+#                  the name this tab's OpenCode session carries in a session
+#                  list, the phone's included, where opencode otherwise shows
+#                  the brief's first line. Defaults to --title with its
+#                  `opencode: ` prefix removed, so an existing caller gets the
+#                  session named for free; an explicit value wins. The name the
+#                  seats use is `wN: deepseek · role · scope`, written here as
+#                  given. --title keeps naming the kitty tab, and nothing else.
+#                  A rename the server refuses is reported on stderr with the
+#                  session id and never fails a launch that is already proven.
 #
 # Exit codes, the same table as claude-tab.sh:
-#   0  launched AND proven: a new opencode session in --cwd on --model, and a
+#   0  launched AND proven: a new opencode session in --cwd on --model, a
 #      presence beacon for the window (the session's own if one appeared, else
-#      one this launcher records: session, window, client pid)
+#      one this launcher records: session, window, client pid), and the session
+#      named after --seat-name (a rename the server refuses is reported on
+#      stderr and does not change this code: the session runs)
 #   1  precondition failed (bad args, relative path, missing file, slot held,
 #      the model's probe failed or hung)
 #   2  kitty remote control unavailable — CALLER MUST FALL BACK TO HEADLESS AND SAY SO
@@ -89,6 +102,7 @@ LAUNCH="${OPENCODE_TAB_LAUNCH:-$(config_root)/scripts/opencode-launch.sh}"
 DB="${OPENCODE_TAB_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db}"
 PRESENCE_LIB="$HERE/../lib/presence.mjs"
 CLIENT_SESSION_LIB="$HERE/../lib/opencode-client-session.mjs"
+SERVER_LIB="$HERE/../lib/opencode-server.mjs"
 # The beacons, as {"beacons":[...]}, from this checkout's presence lib: # same store the --close release writes to, whichever AGENT_SWITCHBOARD_DB # caller pinned (the companion repo's delegator pins its own).
 presence_json() {
   if [ -n "${OPENCODE_TAB_PRESENCE:-}" ]; then "$OPENCODE_TAB_PRESENCE"; return; fi
@@ -144,7 +158,7 @@ case "${1:-}" in
     exit 0 ;;
 esac
 
-TITLE=""; BRIEF=""; OUT=""; MODEL=""; CWD="$PWD"; SLOT_OVERRIDE=""; SERVER=""; PROBE=1; ROLE=""; AGENT=""
+TITLE=""; BRIEF=""; OUT=""; MODEL=""; CWD="$PWD"; SLOT_OVERRIDE=""; SERVER=""; PROBE=1; ROLE=""; AGENT=""; SEAT_NAME=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --title) TITLE="${2:-}"; shift 2 ;;
@@ -155,6 +169,7 @@ while [ $# -gt 0 ]; do
     --server) SERVER="${2:-}"; shift 2 ;;
     --role) ROLE="${2:-}"; shift 2 ;;
     --agent) AGENT="${2:-}"; shift 2 ;;
+    --seat-name) SEAT_NAME="${2:-}"; shift 2 ;;
     --no-probe) PROBE=0; shift ;;
     --slot-override) SLOT_OVERRIDE="${2:-}"; shift 2 ;;
     *) die "unknown argument: $1 (see --help)" ;;
@@ -162,6 +177,11 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$TITLE" ] || die "--title is required"
+# --title names the kitty tab; the OpenCode session has its own title, which
+# opencode derives from the brief's first line and which is what a session list
+# shows. --seat-name names the session: explicit, else --title without its
+# `opencode: ` prefix, so today's callers are named for free.
+[ -n "$SEAT_NAME" ] || SEAT_NAME="${TITLE#opencode: }"
 [ -n "$MODEL" ] || die "--model is required: a tab on the account default is the run nobody chose"
 case "$MODEL" in */*) ;; *) die "--model takes PROVIDER/NAME, got: $MODEL" ;; esac
 # The same role-id gate as claude-tab.sh; an agent id is a generated file stem, also lower case.
@@ -335,6 +355,29 @@ stop_launched_session() { # $1 session id
     || note "could not release the beacon of session $1; it ages out in 20 min"
 }
 
+# The session's own title — the field a session list shows, the phone's
+# included — which opencode derives from the brief's first line unless it is
+# told otherwise, so every seat started from one brief read as that brief. It
+# goes through lib/opencode-server.mjs' requestJson, the one HTTP client and
+# service resolution the prompt path uses: no curl, no second transport. A
+# refusal is reported with the session id and the reason and is never fatal —
+# the session is running and the tab title is already set.
+name_session() { # $1 session id, $2 name
+  [ -n "$1" ] && [ -n "$2" ] || return 1
+  OPENCODE_TAB_SERVER_LIB="$SERVER_LIB" node --input-type=module -e '
+const { requestJson } = await import(process.env.OPENCODE_TAB_SERVER_LIB);
+const r = await requestJson({
+  apiPath: `/api/session/${encodeURIComponent(process.argv[1])}`,
+  method: "PATCH",
+  body: { title: process.argv[2] },
+});
+if (!r.ok) {
+  console.error(`opencode-tab: could not name session ${process.argv[1]} "${process.argv[2]}": ${r.why}; the session runs and the tab title is set`);
+  process.exit(1);
+}
+' "$1" "$2"
+}
+
 # The top-level sessions opencode created in $CWD since the launch whose FIRST
 # user message is this launcher's own brief, as `id<TAB>provider/model[#variant]`,
 # one line per match. Read-only; the store is WAL, so this never blocks it.
@@ -418,6 +461,11 @@ if [ -n "$SESSION" ]; then
     record_launch_beacon "$SESSION" "$WID" "$WPID" \
       || note "could not record a presence beacon for session $SESSION; --who will not list this tab until the session writes one itself"
     note "confirmed: session $SESSION on $GOT in window $WID (no beacon was there, so this launcher recorded one: session, window and client pid $WPID)"
+  fi
+  if [ -n "$SEAT_NAME" ]; then
+    name_session "$SESSION" "$SEAT_NAME" || true
+  else
+    note "the session keeps opencode's title: --title has nothing after its 'opencode: ' prefix and --seat-name was not given"
   fi
   printf 'SESSION=%s\n' "$SESSION"
   [ -n "$OUT" ] && printf 'OUT=%s\n' "$OUT"
