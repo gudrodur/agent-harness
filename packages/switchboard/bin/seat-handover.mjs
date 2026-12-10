@@ -12,9 +12,14 @@
 //       {held: bool, session, window}  (who holds the role now)
 //   seat-handover.mjs verify <role> <window-id> <taker-session>
 //       {claimed: bool, retired: bool}
+//   seat-handover.mjs claim <role> <session>
+//       {claimed: bool, holder: {session, window}|null, refusal: string|null}
+//       (a plain --role launch: did the seat's own first-prompt claim land,
+//       and if not, why did it say it did not). Exits 1 when the store
+//       cannot be read: that is the answer "store error", not "nothing recorded".
 //
 // A missing store answers as "nothing recorded"; it is never created here.
-import { checkHandover, markRetired, readHandoverDb, reseatState } from '../lib/seat-handover.mjs';
+import { checkHandover, markRetired, readHandoverDb, reseatState, roleClaimState } from '../lib/seat-handover.mjs';
 import { roleHolder, withRolesDb } from '../lib/seat-roles.mjs';
 
 const [cmd, ...a] = process.argv.slice(2);
@@ -32,8 +37,10 @@ try {
     }, { held: false }));
   } else if (cmd === 'verify' && a.length === 3) {
     out(readHandoverDb((db) => reseatState(db, { role: a[0], window: a[1], takerSession: a[2] }), { claimed: false, retired: false }));
+  } else if (cmd === 'claim' && a.length === 2) {
+    out(readHandoverDb((db) => roleClaimState(db, { role: a[0], sessionId: a[1] }), { claimed: false, holder: null, refusal: null }));
   } else {
-    process.stderr.write('usage: seat-handover.mjs check <window> <taker> | holder <role> | retired <id> | verify <role> <window> <taker>\n');
+    process.stderr.write('usage: seat-handover.mjs check <window> <taker> | holder <role> | retired <id> | verify <role> <window> <taker> | claim <role> <session>\n');
     process.exit(2);
   }
 } catch (e) {

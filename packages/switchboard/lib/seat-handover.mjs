@@ -46,5 +46,20 @@ export const reseatState = (db, { role, window, takerSession }) => {
   return { claimed: held?.session_id === String(takerSession), retired: row?.retired_at != null };
 };
 
+// Did the claim a launcher asked for (AGENT_SEAT_ROLE) land for `sessionId`?
+// `claimed` is the role row itself. When it is not, `refusal` is the detail the
+// session's own claim recorded (a live holder, a closed seat, an invalid name:
+// lib/agent-mailbox.mjs claimRoleOutcomeFromEnv), or null when the session has
+// recorded nothing, and `holder` is whoever holds the role now.
+export const roleClaimState = (db, { role, sessionId }) => {
+  const held = db.get('SELECT session_id, window_id FROM seat_roles WHERE role = ?', String(role));
+  const refusal = db.get('SELECT detail FROM seat_claim_refusals WHERE session_id = ? AND role = ?', String(sessionId), String(role));
+  return {
+    claimed: held?.session_id === String(sessionId),
+    holder: held ? { session: held.session_id, window: held.window_id ?? null } : null,
+    refusal: refusal?.detail ?? null,
+  };
+};
+
 // A store that does not exist has no handovers, and a read must not create it.
 export const readHandoverDb = readRolesDb;

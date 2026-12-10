@@ -7,6 +7,7 @@ All notable changes to the agent-harness workspace are documented here. The form
 ### Added
 
 - `packages/switchboard`:
+  - `claude-tab.sh --role` and `opencode-tab.sh --role` assert the claim: the launcher waits for the store to show the new session holding the role (as `--reseat` does), and a claim that did not land exits 4 naming the live holder's window and session, the invalid name or the store error, with the window closed (and the OpenCode session stopped). A claim that recorded nothing in time exits 3. `claimRoleOutcomeFromEnv` tells held-by-other, invalid-name and store-error apart and records the reason (`seat_claim_refusals`); `claimRoleFromEnv` keeps its return value. New: `seat-handover.mjs claim <role> <session>`, `AGENT_ROLE_CLAIM_TRIES` (`docs/exit-codes.md`, `docs/seat-roles.md`).
   - `agent-send --require-holder` (with `--to role:<name>`): a role with no live holder exits 24 and writes no row, notice or typed text, instead of queueing for the next claimant and exiting 3, the same code as a send to a live but busy seat. A live holder is sent to as before; the flag with any other target exits 2 (`docs/exit-codes.md`).
   - Resource leases: added resource lease manager (`lib/resource-leases.mjs`) and suite (`tests/resource-leases.test.mjs`) supporting exclusive resource reservation across local agent sessions.
   - Seat lifecycle: added `--retire` and `--reseat` commands, seat handover tracking (`lib/seat-handover.mjs`), and `bin/seat-finished.mjs`.

@@ -758,35 +758,69 @@ export const liveRoleHolder = (db, role, { sessionId = null, presenceFile, inclu
 };
 
 // Claim the role this session was launched with (AGENT_SEAT_ROLE) on its first
-// prompt. A refusal that is not worth a word (a live holder, an invalid name,
-// an unreadable store) is still silent; SEAT_CLOSED is not, because a resumed
-// session otherwise runs with no role and leaves no trace of why. It says so
-// once, on stderr, on the first prompt (seat_claim_refusals). A claim that
-// reopens a closed seat on a proven resume says so on stderr too. The caller
-// records the session's presence first, so the resumed process is already on
-// record when this judges it.
-export const claimRoleFromEnv = ({ sessionId, cwd = null, windowId = null, role = process.env.AGENT_SEAT_ROLE, presenceFile, stderr = process.stderr } = {}) => {
-  if (!role || sessionId == null) return null;
+// prompt, and say what became of it. `outcome` is one of:
+//   claimed       the role is now this session's
+//   already-held  it already was
+//   held-by-other a live seat holds it; nothing changed (`holder` names its
+//                 session and window)
+//   invalid-name  the role name is not a role name
+//   seat-closed   the session sent its LOKA-DONE marker and no resume is proven
+//   store-error   the store could not be read or written (`detail` is its message)
+//   no-role       no role was asked for, or there is no session to claim for
+// Every outcome that leaves the session without its role carries a `detail`
+// line and prints it once on stderr (`[mailbox] AGENT_SEAT_ROLE <role> was not
+// claimed: ...`). The refusals are also recorded per session
+// (seat_claim_refusals), so a launcher can read why a seat it started has no
+// role; a store error cannot be recorded in the store that failed, so it
+// prints every time. A claim that lands clears an earlier refusal.
+export const claimRoleOutcomeFromEnv = ({ sessionId, cwd = null, windowId = null, role = process.env.AGENT_SEAT_ROLE, presenceFile, stderr = process.stderr } = {}) => {
+  if (!role || sessionId == null) return { outcome: 'no-role', role: role || null };
+  const say = (detail) => stderr.write(`[mailbox] AGENT_SEAT_ROLE ${role} was not claimed: ${detail}\n`);
+  // The refusal the session has not been told about yet is printed; a repeat of the same prompt is not.
+  const refuse = (db, outcome, detail, extra = {}) => {
+    if (markClaimRefusal(db, sessionId, { role, detail })) say(detail);
+    return { outcome, role, detail, ...extra };
+  };
   try {
     validateRoleName(role);
+  } catch (e) {
+    try {
+      return withRolesDb((db) => refuse(db, 'invalid-name', e.message));
+    } catch {
+      say(e.message);
+      return { outcome: 'invalid-name', role, detail: e.message };
+    }
+  }
+  try {
     return withRolesDb((db) => {
-      if (roleHolder(db, role)?.session_id === String(sessionId)) return null;
-      if (liveRoleHolder(db, role, { sessionId, presenceFile })) return null;
+      if (roleHolder(db, role)?.session_id === String(sessionId)) return { outcome: 'already-held', role };
+      const live = liveRoleHolder(db, role, { sessionId, presenceFile });
+      if (live) {
+        const window = live.window_id ?? live.beacon?.windowId ?? null;
+        return refuse(db, 'held-by-other', `role ${role} is held by live window ${window ?? '(unknown)'} (session ${live.session_id})`, { holder: { session: live.session_id, window } });
+      }
       try {
         const held = claimRole(db, { role, sessionId, cwd, windowId });
+        db.run('DELETE FROM seat_claim_refusals WHERE session_id = ?', String(sessionId));
         if (held.reopened) stderr.write(`[mailbox] AGENT_SEAT_ROLE ${role} claimed: ${describeReopen(sessionId, held.reopened)}\n`);
       } catch (e) {
         if (e?.code !== SEAT_CLOSED) throw e;
-        if (markClaimRefusal(db, sessionId, { role, detail: e.message })) {
-          stderr.write(`[mailbox] AGENT_SEAT_ROLE ${role} was not claimed: ${e.message}\n`);
-        }
-        return null;
+        return refuse(db, 'seat-closed', e.message);
       }
-      return role;
+      return { outcome: 'claimed', role };
     });
-  } catch {
-    return null;
+  } catch (e) {
+    const detail = `the role store failed: ${e?.message ?? e}`;
+    say(detail);
+    return { outcome: 'store-error', role, detail };
   }
+};
+
+// The role claimed, or null when nothing was claimed (already held included).
+// The reason is in claimRoleOutcomeFromEnv's `outcome`, and on stderr.
+export const claimRoleFromEnv = (opts = {}) => {
+  const r = claimRoleOutcomeFromEnv(opts);
+  return r.outcome === 'claimed' ? r.role : null;
 };
 
 // A word as the shell reads it: unchanged when it is plain, single-quoted otherwise.
