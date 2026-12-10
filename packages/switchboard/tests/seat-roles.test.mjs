@@ -236,6 +236,127 @@ test('a claim the marker closed says why once on stderr', async () => {
   assert.equal(lines.length, 1, 'not repeated on the next prompt');
 });
 
+// A claim that does not land says which way it did not: a launcher (claude-tab.sh and
+// opencode-tab.sh --role) and the seat's own stderr both read the same outcome, and a role
+// seat no longer runs for hours with no role while every notice to role:<name> misses it.
+const HOLDER_WID = 992207;
+const sink = () => {
+  const lines = [];
+  return { lines, stderr: { write: (s) => lines.push(s) } };
+};
+
+test('claim outcome: a role a live seat holds is reported as held-by-other, naming its window and session, once on stderr', async () => {
+  const { claimRoleOutcomeFromEnv, claimRoleFromEnv } = await import('../lib/agent-mailbox.mjs');
+  const { claimRole, roleHolder } = await roles();
+  beacon('live-holder', '/repo/proj', { windowId: HOLDER_WID });
+  await withDb((db) => claimRole(db, { role: 'held-role', sessionId: 'live-holder', cwd: '/repo/proj', windowId: HOLDER_WID }));
+  const { lines, stderr } = sink();
+  // The first prompt, through the entry the seat's prompt script calls: no role, and it says why.
+  assert.equal(claimRoleFromEnv({ sessionId: 'late-comer', role: 'held-role', stderr }), null);
+  assert.equal(lines.length, 1, `one line, got ${JSON.stringify(lines)}`);
+  assert.equal(lines[0], '[mailbox] AGENT_SEAT_ROLE held-role was not claimed: role held-role is held by live window ' + HOLDER_WID + ' (session live-holder)\n');
+  const r = claimRoleOutcomeFromEnv({ sessionId: 'late-comer', role: 'held-role', stderr });
+  assert.equal(r.outcome, 'held-by-other');
+  assert.deepEqual(r.holder, { session: 'live-holder', window: String(HOLDER_WID) });
+  assert.equal(lines.length, 1, 'not repeated on the next prompt');
+  await withDb((db) => assert.equal(roleHolder(db, 'held-role').session_id, 'live-holder', 'the live holder keeps the role'));
+});
+
+test('claim outcome: an invalid role name is reported as invalid-name, once on stderr, and claims nothing', async () => {
+  const { claimRoleOutcomeFromEnv, claimRoleFromEnv } = await import('../lib/agent-mailbox.mjs');
+  const { roleHolder } = await roles();
+  const { lines, stderr } = sink();
+  assert.equal(claimRoleFromEnv({ sessionId: 'badname-1', role: 'Lead Seat', stderr }), null);
+  assert.equal(lines.length, 1, `one line, got ${JSON.stringify(lines)}`);
+  assert.match(lines[0], /^\[mailbox\] AGENT_SEAT_ROLE Lead Seat was not claimed: invalid role name 'Lead Seat'/);
+  const r = claimRoleOutcomeFromEnv({ sessionId: 'badname-1', role: 'Lead Seat', stderr });
+  assert.equal(r.outcome, 'invalid-name');
+  assert.match(r.detail, /invalid role name 'Lead Seat'/);
+  claimRoleOutcomeFromEnv({ sessionId: 'badname-1', role: 'Lead Seat', stderr });
+  assert.equal(lines.length, 1, 'not repeated on the next prompt');
+  await withDb((db) => assert.equal(roleHolder(db, 'Lead Seat'), null));
+});
+
+test('claim outcome: a store that cannot be used is reported as store-error with its message, on stderr every time', async () => {
+  const { claimRoleOutcomeFromEnv, claimRoleFromEnv } = await import('../lib/agent-mailbox.mjs');
+  const broken = path.join(tmp, 'a-directory-not-a-store');
+  fs.mkdirSync(broken, { recursive: true });
+  const saved = process.env.AGENT_SWITCHBOARD_DB;
+  process.env.AGENT_SWITCHBOARD_DB = broken;
+  try {
+    const { lines, stderr } = sink();
+    assert.equal(claimRoleFromEnv({ sessionId: 'store-1', role: 'store-role', stderr }), null);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /^\[mailbox\] AGENT_SEAT_ROLE store-role was not claimed: the role store failed: /);
+    const r = claimRoleOutcomeFromEnv({ sessionId: 'store-1', role: 'store-role', stderr });
+    assert.equal(r.outcome, 'store-error');
+    assert.match(r.detail, /^the role store failed: .+/);
+    assert.equal(lines.length, 2, 'a store error cannot be recorded in the store that failed, so it is said each time');
+  } finally {
+    process.env.AGENT_SWITCHBOARD_DB = saved;
+  }
+});
+
+test('claim outcome: a free role is claimed, silently, and a refusal recorded earlier goes with it', async () => {
+  const { claimRoleOutcomeFromEnv, claimRoleFromEnv } = await import('../lib/agent-mailbox.mjs');
+  const { claimRole, roleHolder, releaseRole } = await roles();
+  beacon('holder-then-gone', '/repo/proj', { windowId: 41 });
+  await withDb((db) => claimRole(db, { role: 'free-later', sessionId: 'holder-then-gone', windowId: 41 }));
+  const { lines, stderr } = sink();
+  assert.equal(claimRoleFromEnv({ sessionId: 'second-seat', role: 'free-later', stderr }), null);
+  assert.equal(lines.length, 1, 'the refusal is said');
+  await withDb((db) => releaseRole(db, { role: 'free-later', sessionId: 'holder-then-gone' }));
+  assert.equal(claimRoleFromEnv({ sessionId: 'second-seat', role: 'free-later', stderr }), 'free-later');
+  assert.equal(lines.length, 1, 'a claim that lands prints nothing');
+  const r = claimRoleOutcomeFromEnv({ sessionId: 'second-seat', role: 'free-later', stderr });
+  assert.equal(r.outcome, 'already-held');
+  await withDb((db) => {
+    assert.equal(roleHolder(db, 'free-later').session_id, 'second-seat');
+    assert.equal(db.get('SELECT 1 AS x FROM seat_claim_refusals WHERE session_id = ?', 'second-seat'), undefined, 'the earlier refusal no longer says the seat has no role');
+  });
+  assert.equal(claimRoleOutcomeFromEnv({ sessionId: 'second-seat', role: '', stderr }).outcome, 'no-role');
+});
+
+// One refusal row per session, but a later refusal is another fact: another role, another
+// holder, or the seat's closure. The first row must not shadow it (it was INSERT OR IGNORE), or a
+// launcher reading by (session, role) misses the answer and a closed seat is never told.
+const [WIN_A, WIN_B, WIN_C] = [992301, 992302, 992303];
+test('claim outcome: a refusal for another role, a changed holder or a closed seat replaces the recorded one and is said again', async () => {
+  const { claimRoleOutcomeFromEnv } = await import('../lib/agent-mailbox.mjs');
+  const { roleClaimState } = await import('../lib/seat-handover.mjs');
+  const { claimRole, releaseRole, closeSeat } = await roles();
+  beacon('holder-a', '/repo/proj', { windowId: WIN_A });
+  beacon('holder-b', '/repo/proj', { windowId: WIN_B });
+  beacon('holder-c', '/repo/proj', { windowId: WIN_C });
+  await withDb((db) => {
+    claimRole(db, { role: 'role-a', sessionId: 'holder-a', windowId: WIN_A });
+    claimRole(db, { role: 'role-b', sessionId: 'holder-b', windowId: WIN_B });
+  });
+  const { lines, stderr } = sink();
+  assert.equal(claimRoleOutcomeFromEnv({ sessionId: 'switcher', role: 'role-a', stderr }).outcome, 'held-by-other');
+  assert.equal(claimRoleOutcomeFromEnv({ sessionId: 'switcher', role: 'role-b', stderr }).outcome, 'held-by-other');
+  assert.equal(lines.length, 2, 'the refusal for the second role is said too');
+  await withDb((db) => {
+    assert.match(roleClaimState(db, { role: 'role-b', sessionId: 'switcher' }).refusal, new RegExp(`role role-b is held by live window ${WIN_B} \\(session holder-b\\)`));
+  });
+  // The holder of role-b changes: the same session is refused again, now by another seat.
+  await withDb((db) => {
+    releaseRole(db, { role: 'role-b', sessionId: 'holder-b' });
+    claimRole(db, { role: 'role-b', sessionId: 'holder-c', windowId: WIN_C });
+  });
+  claimRoleOutcomeFromEnv({ sessionId: 'switcher', role: 'role-b', stderr });
+  assert.equal(lines.length, 3, 'a changed holder is said');
+  await withDb((db) => {
+    assert.match(roleClaimState(db, { role: 'role-b', sessionId: 'switcher' }).refusal, new RegExp(`live window ${WIN_C} \\(session holder-c\\)`), 'the launcher reads the current holder, not a stale one');
+  });
+  // A closed seat is told so, though an earlier refusal exists.
+  await withDb((db) => closeSeat(db, { sessionId: 'switcher', now: Date.now() - 60_000 }));
+  await withDb((db) => releaseRole(db, { role: 'role-b', sessionId: 'holder-c' }));
+  const closed = claimRoleOutcomeFromEnv({ sessionId: 'switcher', role: 'role-b', stderr });
+  assert.equal(closed.outcome, 'seat-closed');
+  assert.match(lines.at(-1), /LOKA-DONE/, 'the SEAT_CLOSED notice reaches a seat that was refused before');
+});
+
 // The same through the real hook, which is where the seat reads it: one stderr
 // line on the first prompt, nothing on the next.
 test('the inject hook prints the closed-claim notice once', async () => {

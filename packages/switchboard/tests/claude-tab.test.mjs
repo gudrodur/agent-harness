@@ -43,6 +43,7 @@ before(async () => {
   config = path.join(stateDir, 'claude.json');
   other = spawn('/usr/bin/sleep', ['600'], { stdio: 'ignore' });
   const lsJson = `[{"tabs":[{"windows":[{"id":${WID},"pid":${process.pid}},{"id":${OTHER_WID},"pid":${other.pid}}]}]}]`;
+  const lsWithoutWid = `[{"tabs":[{"windows":[{"id":${OTHER_WID},"pid":${other.pid}}]}]}]`;
   await fs.writeFile(
     path.join(binDir, 'kitty'),
     [
@@ -57,6 +58,9 @@ before(async () => {
       // answer (a kitty that stops answering once the tab is open).
       '        if [ -f "$state/ls-fail-after-launch" ] && [ -f "$state/launched" ]; then n=$(cat "$state/ls-after-count" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$state/ls-after-count"; [ "$n" -le "$(cat "$state/ls-fail-after-launch")" ] && { echo "Error: Failed to connect: Connection refused" >&2; exit 1; }; fi',
       '        if [ -f "$state/ls-fail-after" ]; then n=$(cat "$state/ls-count" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$state/ls-count"; [ "$n" -gt "$(cat "$state/ls-fail-after")" ] && exit 1; fi',
+      // A close that took effect: the closed window is no longer listed (close-noop: kitty reports
+      // success and the window stays, as a close that did not reach it).
+      '        if [ -f "$state/closed" ] && [ ! -f "$state/close-noop" ] && grep -q "id:' + WID + '$" "$state/closed"; then printf \'%s\\n\' ' + JSON.stringify(lsWithoutWid) + '; exit 0; fi',
       '        [ -f "$state/ls.json" ] && { cat "$state/ls.json"; exit 0; }',
       '        if [ -f "$state/gone" ]; then echo "[]"; else printf \'%s\\n\' ' + JSON.stringify(lsJson) + '; fi ;;',
       '  @/launch) printf \'%s\\n\' "$@" > "$state/launch-args"; : > "$state/launched"',
@@ -83,7 +87,7 @@ after(async () => {
 });
 
 beforeEach(async () => {
-  for (const f of ['launch-args', 'closed', 'screen', 'ls.json', 'ls-fail-after', 'ls-count', 'ls-fail-after-launch', 'ls-after-count', 'launched', 'claim-calls-launch', 'fake-claim-launch.mjs', 'switchboard.db', 'switchboard.db-wal', 'switchboard.db-shm', 'nokitty', 'gone', 'session.jsonl', 'on-launch', 'on-sleep', 'hang', 'kitty-calls', 'sessions', 'opencode-tab-launched.' + os.userInfo().uid]) {
+  for (const f of ['launch-args', 'closed', 'screen', 'ls.json', 'ls-fail-after', 'ls-count', 'ls-fail-after-launch', 'ls-after-count', 'launched', 'claim-calls-launch', 'fake-claim-launch.mjs', 'switchboard.db', 'switchboard.db-wal', 'switchboard.db-shm', 'nokitty', 'gone', 'close-noop', 'session.jsonl', 'on-launch', 'on-sleep', 'hang', 'kitty-calls', 'sessions', 'opencode-tab-launched.' + os.userInfo().uid]) {
     await fs.rm(path.join(stateDir, f), { recursive: true, force: true });
   }
   await fs.rm(projects, { recursive: true, force: true });
@@ -483,6 +487,7 @@ test('the session is named after the tab title, so the window title is not the f
 
 test('--role puts AGENT_SEAT_ROLE in the launched window environment', async () => {
   await session('claude-opus-5-5');
+  await firstPrompt();
   const r = await tab(full('--role', 'lead'));
   assert.equal(r.code, 0, r.err);
   const args = await fs.readFile(path.join(stateDir, 'launch-args'), 'utf8');
@@ -491,6 +496,7 @@ test('--role puts AGENT_SEAT_ROLE in the launched window environment', async () 
 
 test('the launcher\'s numeric KITTY_WINDOW_ID goes in as AGENT_DISPATCHED_BY, for a package tab and a seat', async () => {
   await session('claude-opus-5-5');
+  await firstPrompt();
   let r = await tab(full('--role', 'lead'), { KITTY_WINDOW_ID: '4' });
   assert.equal(r.code, 0, r.err);
   let args = await fs.readFile(path.join(stateDir, 'launch-args'), 'utf8');
@@ -570,6 +576,19 @@ const windows = async ({ status = 'idle', pid = other.pid, sessionId = OLD_SESSI
   await fs.writeFile(path.join(stateDir, 'ls.json'), `[{"tabs":[{"windows":[{"id":${WID},"pid":${process.pid}},{"id":${OTHER_WID},"pid":${pid},"foreground_processes":${fg}}]}]}]`);
 };
 const retire = (id = OTHER_WID, env = {}) => tab(['--retire', String(id)], { CLAUDE_CODE_SESSION_ID: NEW_SESSION, KITTY_WINDOW_ID: String(WID), ...env });
+
+// What a plain --role seat does in its first prompt: the real UserPromptSubmit script
+// (hooks/claude/mailbox-inject.mjs) runs with AGENT_SEAT_ROLE in its environment and claims,
+// or refuses, the role in the launcher's store.
+const INJECT = fileURLToPath(new URL('../hooks/claude/mailbox-inject.mjs', import.meta.url));
+const firstPrompt = async ({ role = 'lead', session: sid = NEW_SESSION } = {}) => {
+  const lines = [
+    '#!/usr/bin/env bash',
+    `export AGENT_SEAT_ROLE=${JSON.stringify(role)} KITTY_WINDOW_ID=${WID} AGENT_SWITCHBOARD_DB=${JSON.stringify(dbFile())}`,
+    `printf '%s' ${JSON.stringify(JSON.stringify({ cwd, session_id: sid }))} | node ${JSON.stringify(INJECT)} >/dev/null 2>&1`,
+  ];
+  await fs.writeFile(path.join(stateDir, 'on-launch'), lines.join('\n') + '\n', { mode: 0o755 });
+};
 
 test('--help documents --retire, --reseat and the retire exit codes', async () => {
   const r = await tab(['--help']);
@@ -785,6 +804,153 @@ test('--reseat end to end: the prompt claims then retires, the launcher verifies
   assert.match(await fs.readFile(path.join(stateDir, 'closed'), 'utf8'), new RegExp(`id:${OTHER_WID}`));
   const [row] = await handoverRows();
   assert.equal(row.taker_session, NEW_SESSION);
+});
+
+// A plain --role launch is proven only when the store shows the session holding the role.
+test('--role: the seat claims the role in its first prompt, the launcher reads it from the store and exits 0', async () => {
+  await session('claude-opus-5-5');
+  await firstPrompt();
+  const r = await tab(full('--role', 'lead'));
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /role lead claimed by session new-session/);
+  assert.equal(await exists('closed'), false, 'a seat that holds its role keeps its window');
+  const held = await withStore((db) => db.get('SELECT session_id FROM seat_roles WHERE role = ?', 'lead'));
+  assert.equal(held.session_id, NEW_SESSION);
+});
+
+test('--role: a live seat holds the role, so the launch fails with the holder named and the window is closed', async () => {
+  await windows();
+  await oldHolder();
+  await session('claude-opus-5-5');
+  await firstPrompt();
+  const r = await tab(full('--role', 'lead'));
+  assert.equal(r.code, 4, r.err);
+  assert.match(r.err, new RegExp(`did not get role lead: role lead is held by live window ${OTHER_WID} \\(session ${OLD_SESSION}\\)`));
+  assert.match(r.err, /window was closed/);
+  assert.match(await fs.readFile(path.join(stateDir, 'closed'), 'utf8'), new RegExp(`id:${WID}`), 'no session is left running behind the refused launch');
+  const held = await withStore((db) => db.get('SELECT session_id FROM seat_roles WHERE role = ?', 'lead'));
+  assert.equal(held.session_id, OLD_SESSION, 'the live holder keeps its role');
+});
+
+test('--role: a role store that stays unreadable is the unproven exit 3 with the read error named, and the window stays open', async () => {
+  await session('claude-opus-5-5');
+  await fs.writeFile(dbFile(), 'this is not a database, so no claim can be read from it\n'.repeat(200));
+  const r = await tab(full('--role', 'lead'), { AGENT_ROLE_CLAIM_TRIES: '3' });
+  assert.equal(r.code, 3, r.err);
+  assert.match(r.err, /role lead not proven: the role store could not be read \(.+\)/);
+  assert.match(r.err, new RegExp(`Window ${WID} is left open`));
+  assert.equal(await exists('closed'), false, 'a seat that may hold its role is never closed on a read error');
+});
+
+// One failed read (a busy store) must not kill a seat that holds its role: the read is retried.
+test('--role: one failed store read is retried, and the claim that landed in the meantime proves the launch', async () => {
+  await session('claude-opus-5-5');
+  await fs.writeFile(dbFile(), 'this is not a database, so no claim can be read from it\n'.repeat(200));
+  // The store heals between the first read and the second: a launcher sleep is the tick the
+  // test uses (sleep is a no-op in the harness). The wait loop sleeps once before the read.
+  const heal = path.join(stateDir, 'heal-store.mjs');
+  await fs.writeFile(heal, [
+    "import fs from 'node:fs';",
+    "import { claimRole } from " + JSON.stringify(new URL('../lib/seat-roles.mjs', import.meta.url).href) + ';',
+    "import { openStore } from " + JSON.stringify(new URL('../lib/store.mjs', import.meta.url).href) + ';',
+    `const f = ${JSON.stringify(dbFile())};`,
+    "for (const x of [f, f + '-wal', f + '-shm']) fs.rmSync(x, { force: true });",
+    'const db = openStore(f);',
+    `claimRole(db, { role: 'lead', sessionId: ${JSON.stringify(NEW_SESSION)}, cwd: ${JSON.stringify(cwd)}, windowId: ${WID} });`,
+    'db.close();',
+    '',
+  ].join('\n'));
+  const counter = path.join(stateDir, 'sleep-count');
+  await fs.rm(counter, { force: true });
+  await fs.writeFile(path.join(stateDir, 'on-sleep'), [
+    '#!/usr/bin/env bash',
+    `n=$(cat ${JSON.stringify(counter)} 2>/dev/null || echo 0); n=$((n + 1)); echo $n > ${JSON.stringify(counter)}`,
+    `[ "$n" = 2 ] && node ${JSON.stringify(heal)}`,
+    'exit 0',
+    '',
+  ].join('\n'), { mode: 0o755 });
+  const r = await tab(full('--role', 'lead'), { AGENT_ROLE_CLAIM_TRIES: '4' });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /role lead claimed by session new-session/);
+  assert.equal(await exists('closed'), false);
+});
+
+test('--role: a refused launch whose window did not actually close is the unproven exit 3 naming the window, not "nothing is running"', async () => {
+  await windows();
+  await oldHolder();
+  await session('claude-opus-5-5');
+  await firstPrompt();
+  await fs.writeFile(path.join(stateDir, 'close-noop'), '');
+  const r = await tab(full('--role', 'lead'));
+  assert.equal(r.code, 3, r.err);
+  assert.match(r.err, new RegExp(`window ${WID} is still open`));
+  assert.doesNotMatch(r.err, /nothing is running/);
+  assert.match(r.err, /role lead is held by live window/);
+});
+
+test('--role on a --resume: a refused claim never closes the resumed seat; exit 3 with the window open and the reason named', async () => {
+  await windows();
+  await oldHolder();
+  await oldTranscript();
+  await writeRegistry(await registryRow({ start: '1' }));
+  const row = JSON.stringify({ type: 'assistant', cwd, sessionId: SID, message: { model: 'claude-opus-5-5', content: [] } });
+  await fs.writeFile(path.join(stateDir, 'on-launch'), [
+    '#!/usr/bin/env bash',
+    `printf '%s\n' ${JSON.stringify(row)} >> ${JSON.stringify(path.join(tdir, `${SID}.jsonl`))}`,
+    `export AGENT_SEAT_ROLE=lead KITTY_WINDOW_ID=${WID} AGENT_SWITCHBOARD_DB=${JSON.stringify(dbFile())}`,
+    `printf '%s' ${JSON.stringify(JSON.stringify({ cwd, session_id: SID }))} | node ${JSON.stringify(INJECT)} >/dev/null 2>&1`,
+    '',
+  ].join('\n'), { mode: 0o755 });
+  const r = await tab(resume('--role', 'lead'));
+  assert.equal(r.code, 3, r.err);
+  assert.match(r.err, /role lead is held by live window/);
+  assert.match(r.err, new RegExp(`Window ${WID} is left open`));
+  assert.equal(await exists('closed'), false, 'a resumed seat is never closed by a refused claim');
+});
+
+test('--role: stderr noise from the claim reader does not hide a claim that landed', async () => {
+  await session('claude-opus-5-5');
+  await firstPrompt();
+  const noise = path.join(stateDir, 'stderr-noise.cjs');
+  await fs.writeFile(noise, "process.stderr.write('(node:1) ExperimentalWarning: a warning the reader printed on stderr\\n');\n");
+  const r = await tab(full('--role', 'lead'), { NODE_OPTIONS: `--require=${noise}` });
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /role lead claimed by session new-session/);
+});
+
+test('--role: AGENT_ROLE_CLAIM_TRIES must be a positive integer; 0 is not "do not wait"', async () => {
+  await session('claude-opus-5-5');
+  const r = await tab(full('--role', 'lead'), { AGENT_ROLE_CLAIM_TRIES: '0' });
+  assert.equal(r.code, 3, r.err);
+  assert.match(r.err, /recorded no refusal in 30 s/, 'the default wait applies');
+});
+
+test('--role: a claim that recorded nothing is the unproven exit 3, and the window is left open to look at', async () => {
+  await session('claude-opus-5-5');
+  const r = await tab(full('--role', 'lead'), { AGENT_ROLE_CLAIM_TRIES: '3' });
+  assert.equal(r.code, 3, r.err);
+  assert.match(r.err, /role lead not proven: session new-session has not claimed role lead and recorded no refusal/);
+  assert.match(r.err, new RegExp(`Window ${WID} is left open`));
+  assert.equal(await exists('closed'), false);
+});
+
+test('--role: a refusal the seat recorded for another role is not read as this launch\'s answer', async () => {
+  await session('claude-opus-5-5');
+  await withStore((db) => db.run('INSERT INTO seat_claim_refusals (session_id, role, ts, detail) VALUES (?, ?, ?, ?)', NEW_SESSION, 'other-role', Date.now(), 'role other-role is held by live window ' + OTHER_WID + ' (session x)'));
+  const r = await tab(full('--role', 'lead'), { AGENT_ROLE_CLAIM_TRIES: '2' });
+  assert.equal(r.code, 3, r.err);
+});
+
+test('seat-handover claim reports the claim, the holder and the refusal the session recorded', async () => {
+  const { claimRole, markClaimRefusal } = await import('../lib/seat-roles.mjs');
+  const ask = async (role, sid) => JSON.parse((await run('node', [path.join(path.dirname(SCRIPT), 'seat-handover.mjs'), 'claim', role, sid], { env: tabEnv() })).stdout);
+  assert.deepEqual(await ask('lead', NEW_SESSION), { claimed: false, holder: null, refusal: null }, 'no store yet is nothing recorded');
+  await withStore((db) => {
+    claimRole(db, { role: 'lead', sessionId: OLD_SESSION, windowId: OTHER_WID });
+    markClaimRefusal(db, NEW_SESSION, { role: 'lead', detail: 'role lead is held by live window ' + OTHER_WID + ' (session old-seat-session)' });
+  });
+  assert.deepEqual(await ask('lead', NEW_SESSION), { claimed: false, holder: { session: OLD_SESSION, window: String(OTHER_WID) }, refusal: 'role lead is held by live window ' + OTHER_WID + ' (session old-seat-session)' });
+  assert.equal((await ask('lead', OLD_SESSION)).claimed, true);
 });
 
 test('--reseat refuses before launching when the reseat rules file is missing', async () => {

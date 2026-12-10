@@ -200,12 +200,17 @@ export const seatClosed = (db, sessionId) => {
 
 export const SEAT_CLOSED = 'SEAT_CLOSED';
 
-// Record a refused AGENT_SEAT_ROLE claim. True only for the first caller: the
-// hook for one prompt runs more than once (and every later prompt runs it
-// again), so INSERT OR IGNORE is what makes the notice once per session.
+// Record a refused AGENT_SEAT_ROLE claim. True only when this refusal is news:
+// the prompt script for one prompt runs more than once (and every later prompt
+// runs it again), so a repeat of the same role and reason must stay silent. A
+// different role or reason replaces the row and is news again: the row is keyed
+// by session, and a first refusal that stayed forever would hide the current
+// holder from a launcher that reads it, and the seat's closure from the seat.
 export const markClaimRefusal = (db, sessionId, { role, detail, now = Date.now() } = {}) =>
   Number(db.run(
-    'INSERT OR IGNORE INTO seat_claim_refusals (session_id, role, ts, detail) VALUES (?, ?, ?, ?)',
+    `INSERT INTO seat_claim_refusals (session_id, role, ts, detail) VALUES (?, ?, ?, ?)
+     ON CONFLICT (session_id) DO UPDATE SET role = excluded.role, ts = excluded.ts, detail = excluded.detail
+     WHERE seat_claim_refusals.role IS NOT excluded.role OR seat_claim_refusals.detail IS NOT excluded.detail`,
     String(sessionId), String(role), Number(now), String(detail),
   ).changes ?? 0) === 1;
 
