@@ -22,6 +22,10 @@
 #   --role NAME  start the session with AGENT_SEAT_ROLE=NAME in its environment:
 #                its first prompt claims the seat role (mail for `--to role:NAME`
 #                then follows this session; see agent-send.mjs --claim-role).
+#                The launch is proven only when the store shows the session
+#                holding the role: a live holder, a closed seat or an unreadable
+#                store closes the window and exits 4 naming why; a claim that
+#                recorded nothing within 30 s exits 3 with the window left open.
 #                The session is also started with --name <title>, so the kitty
 #                window title is the tab title, not the first prompt.
 #   (always)     when the launcher has a numeric KITTY_WINDOW_ID the window is also
@@ -85,7 +89,11 @@
 #   3  launched but not proven (window id still printed; a wrong model closes it;
 #      kitty that stops answering after the launch leaves it open, recorded and
 #      claimed: never relaunch or fall back to headless on 3);
-#      with --reseat, also: the role was not claimed or the old window not retired
+#      with --reseat, also: the role was not claimed or the old window not retired;
+#      with --role, also: the claim recorded nothing (window left open, look at it)
+#   4  with --role: the seat started but its role claim was refused or the role store
+#      could not be read; the window was closed, nothing is running, relaunch once the
+#      role is free
 #
 # --retire exit codes (0 retired, or the window was already gone; 1 and 2 as above):
 #   20  no usable handover: none names the window, it names another session as
@@ -432,6 +440,24 @@ if [ -n "$RESEAT" ] && [ -n "$GOT" ] && { [ "$RC" = 0 ] || [ "$BRIDGE" = 1 ]; };
     printf 'SESSION=%s\n' "$SESSION"
     exit 3
   fi
+fi
+# A plain --role: the claim runs in the seat's first prompt through AGENT_SEAT_ROLE and
+# declines without a word to take a live holder's role, so a seat could run for hours with
+# no role and every notice to role:NAME missing it. The launch is only proven once the store
+# says the session holds the role, the same wait and the same store read as --reseat. A claim
+# that was refused (or a store that cannot be read) closes the window, as a wrong model does:
+# a seat that was not meant to run without its role must not run. Nothing recorded at all
+# is the unproven exit 3, window left open.
+if [ -n "$ROLE" ] && [ -z "$RESEAT" ] && [ -n "$GOT" ] && { [ "$RC" = 0 ] || [ "$BRIDGE" = 1 ]; }; then
+  ROLE_SESSION=$(basename "$SESSION" .jsonl)
+  RRC=0; tab_ledger_assert_role "$ROLE" "$ROLE_SESSION" || RRC=$?
+  case "$RRC" in
+    0) note "role $ROLE claimed by session $ROLE_SESSION" ;;
+    4) close_it
+       die "session $ROLE_SESSION did not get role $ROLE: $ROLE_CLAIM_WHY. The window was closed; nothing is running for this launch. Free the role (close its holder, or claim it with agent-send --claim-role $ROLE --take-over) and launch again." 4 ;;
+    *) printf 'SESSION=%s\n' "$SESSION"
+       die "role $ROLE not proven: $ROLE_CLAIM_WHY. Window $WID is left open: look at it before relaunching, it may be running without its role." 3 ;;
+  esac
 fi
 if [ -n "$GOT" ] && { [ "$RC" = 0 ] || [ "$BRIDGE" = 1 ]; }; then
   note "confirmed: session $(basename "$SESSION" .jsonl) on $GOT${RC_NAME:+, Remote Control \"$RC_NAME\"}"

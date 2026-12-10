@@ -118,6 +118,7 @@ beforeEach(async () => {
     await fs.rm(path.join(stateDir, f), { force: true });
   }
   await fs.rm(db, { force: true });
+  for (const f of ['switchboard.db', 'switchboard.db-wal', 'switchboard.db-shm']) await fs.rm(path.join(stateDir, f), { force: true });
   const d = new DatabaseSync(db);
   // Both tables, as a real store holds them: `session` is the older mirror that
   // still exists beside `session_v2`, which v2.0.29+ writes and the resolver reads.
@@ -258,11 +259,67 @@ test('no AGENT_DISPATCHED_BY when the launcher has no numeric KITTY_WINDOW_ID', 
 test('--role sets AGENT_SEAT_ROLE in the window env and --agent reaches mini', async () => {
   await beacon(WID);
   addSession('ses_role', MODEL);
-  const r = await tab([...full(), '--role', 'test-role', '--agent', 'overseer']);
+  await seatClaim('ses_role');
+  const r = await tab([...full(), '--role', 'test-role', '--agent', 'overseer'], roleEnv());
   assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /role test-role claimed by session ses_role/);
   const args = await fs.readFile(path.join(stateDir, 'launch-args'), 'utf8');
   assert.match(args, /^--env\nAGENT_SEAT_ROLE=test-role$/m);
   assert.match(args, /^--agent\noverseer$/m);
+});
+
+// A --role launch is proven only when the store shows the session holding the role: the seat's
+// plugin claims it on its first prompt through claimRoleFromEnv and records why when it cannot.
+const HOLDER_WID = 992207;
+const roleDb = () => path.join(stateDir, 'switchboard.db');
+const roleEnv = (extra = {}) => ({ AGENT_SWITCHBOARD_DB: roleDb(), AGENT_ROLE_CLAIM_TRIES: '3', ...extra });
+// The seat's own claim, run the way its plugin runs it, against the launcher's store.
+const seatClaim = async (sessionId, { holder = null } = {}) => {
+  const { claimRoleOutcomeFromEnv } = await import('../lib/agent-mailbox.mjs');
+  const { recordPresence } = await import('../lib/presence.mjs');
+  const { claimRole } = await import('../lib/seat-roles.mjs');
+  const { openStore } = await import('../lib/store.mjs');
+  process.env.AGENT_SWITCHBOARD_DB = roleDb();
+  try {
+    if (holder) {
+      recordPresence({ sessionId: holder, cwd, windowId: HOLDER_WID, mailbox: true });
+      const store = openStore(roleDb());
+      try { claimRole(store, { role: 'test-role', sessionId: holder, cwd, windowId: HOLDER_WID }); } finally { store.close(); }
+    }
+    return claimRoleOutcomeFromEnv({ sessionId, cwd, role: 'test-role', stderr: { write: () => {} } });
+  } finally {
+    delete process.env.AGENT_SWITCHBOARD_DB;
+  }
+};
+
+test('--role: a live seat holds the role, so the launch fails with the holder named, the session is stopped and the window closed', async () => {
+  await beacon(WID);
+  addSession('ses_role', MODEL);
+  assert.equal((await seatClaim('ses_role', { holder: 'ses_holder' })).outcome, 'held-by-other');
+  const r = await tab([...full(), '--role', 'test-role'], roleEnv());
+  assert.equal(r.code, 4, r.err);
+  assert.match(r.err, new RegExp(`session ses_role did not get role test-role: role test-role is held by live window ${HOLDER_WID} \\(session ses_holder\\)`));
+  assert.match(r.err, /window was closed and the session stopped/);
+  assert.match(await fs.readFile(path.join(stateDir, 'closed'), 'utf8'), new RegExp(`id:${WID}`));
+});
+
+test('--role: a role store that cannot be read fails the launch with the store error and closes the window', async () => {
+  await beacon(WID);
+  addSession('ses_role', MODEL);
+  await fs.writeFile(roleDb(), 'this is not a database, so no claim can be read from it\n'.repeat(200));
+  const r = await tab([...full(), '--role', 'test-role'], roleEnv());
+  assert.equal(r.code, 4, r.err);
+  assert.match(r.err, /did not get role test-role: the role store could not be read \(.+\)/);
+  assert.match(await fs.readFile(path.join(stateDir, 'closed'), 'utf8'), new RegExp(`id:${WID}`));
+});
+
+test('--role: a claim that recorded nothing is the unproven exit 3, and the window is left open to look at', async () => {
+  await beacon(WID);
+  addSession('ses_role', MODEL);
+  const r = await tab([...full(), '--role', 'test-role'], roleEnv());
+  assert.equal(r.code, 3, r.err);
+  assert.match(r.err, /role test-role not proven: session ses_role has not claimed role test-role and recorded no refusal/);
+  assert.equal(await exists('closed'), false);
 });
 
 test('a malformed --role or --agent is refused before the launch', async () => {

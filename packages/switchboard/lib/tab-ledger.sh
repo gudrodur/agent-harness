@@ -24,6 +24,9 @@
 #                                                other launchers (empty: the slot is free)
 #   tab_ledger_launch_pid <id>                   the pid of a window just launched, the read
 #                                                retried while kitty does not answer
+#   tab_ledger_assert_role <role> <session>      --role: wait for the store to show the session
+#                                                holding the role; 0 held, 4 refused (ROLE_CLAIM_WHY),
+#                                                3 nothing recorded in time
 #   tab_ledger_add_row <id> <pid> <title> <cwd> <brief-ref>
 #                                                record a launched window and claim its brief
 #
@@ -447,4 +450,35 @@ tab_ledger_add_row() { # $1 = id, $2 = pid, $3 = title, $4 = cwd, $5 = brief ref
 tab_ledger_die_unproven() { # $1 = id
   printf 'WINDOW_ID=%s\n' "$1"
   die "window $1 was launched, but kitty remote control did not answer after it (${KITTY_LS_MSG:-no answer}), so its start is not proven. Do not relaunch and do not fall back to headless: the tab is open, recorded with an unknown pid and its brief claimed. Look at the window, or run --list once kitty answers." 3
+}
+
+# A plain --role launch: did the seat's own first-prompt claim of AGENT_SEAT_ROLE
+# land? Reads the store (bin/seat-handover.mjs claim), never the seat's words,
+# once the session is proven started: the claim runs before the first turn, so
+# the answer is normally there on the first read. Sets ROLE_CLAIM_WHY, and
+# returns
+#   0  the session holds the role
+#   4  it does not, and the session said why (a live holder, a closed seat, an
+#      invalid name) or the role store cannot be read: the caller closes the
+#      window and refuses the launch
+#   3  nothing recorded within AGENT_ROLE_CLAIM_TRIES reads (default 15, two
+#      seconds apart): the claim hook may not be installed, or the store failed
+#      under it; the caller leaves the window open, as --reseat does
+# The same bounded wait --reseat uses for its claim, on the same store read.
+tab_ledger_assert_role() { # $1 = role, $2 = session id
+  local i verdict tries="${AGENT_ROLE_CLAIM_TRIES:-15}"
+  ROLE_CLAIM_WHY=""
+  for i in $(seq 1 "$tries"); do
+    # stderr joins stdout: on success the reader prints only JSON, on failure its one error line.
+    if ! verdict=$(node "$HERE/seat-handover.mjs" claim "$1" "$2" 2>&1); then
+      ROLE_CLAIM_WHY="the role store could not be read ($(printf '%s' "$verdict" | head -c 300)), so whether session $2 holds role $1 cannot be told"
+      return 4
+    fi
+    [ "$(printf '%s' "$verdict" | jq -r '.claimed // false')" = true ] && return 0
+    ROLE_CLAIM_WHY=$(printf '%s' "$verdict" | jq -r '.refusal // empty')
+    [ -n "$ROLE_CLAIM_WHY" ] && return 4
+    [ "$i" -lt "$tries" ] && sleep 2
+  done
+  ROLE_CLAIM_WHY="session $2 has not claimed role $1 and recorded no refusal in $((tries * 2)) s"
+  return 3
 }

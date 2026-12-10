@@ -24,7 +24,11 @@
 #   --role NAME    start the session with AGENT_SEAT_ROLE=NAME in its environment:
 #                  its first prompt claims the seat role, so mail for `--to
 #                  role:NAME` reaches this session (the same contract as
-#                  claude-tab.sh --role).
+#                  claude-tab.sh --role): the launch is proven only when the
+#                  store shows the session holding the role. A refused claim
+#                  (a live holder, an unreadable store) stops the session,
+#                  closes the window and exits 4 naming why; a claim that
+#                  recorded nothing within 30 s exits 3, window left open.
 #   --agent NAME   start opencode on that agent (`mini --agent NAME`): the
 #                  generated role file a standing seat's system prompt comes
 #                  from. The caller resolves the role to an agent id; this
@@ -51,7 +55,11 @@
 #   2  kitty remote control unavailable — CALLER MUST FALL BACK TO HEADLESS AND SAY SO
 #   3  launched but not proven (window id still printed; a wrong model closes it;
 #      kitty that stops answering after the launch leaves it open, recorded and
-#      claimed: never relaunch or fall back to headless on 3)
+#      claimed: never relaunch or fall back to headless on 3; with --role, also:
+#      the claim recorded nothing, window left open, look at it)
+#   4  with --role: the session started but its role claim was refused or the role
+#      store could not be read; the session was stopped and the window closed,
+#      nothing is running, relaunch once the role is free
 # HELP-END
 #
 # opencode needs no provider table, key step, readiness poll or send through
@@ -453,6 +461,23 @@ if [ -n "$SESSION" ] && [ "$GOT" != "$WANT" ]; then
   stop_launched_session "$SESSION"
   close_it
   die "session $SESSION is on model $GOT but was launched as $MODEL — the window was closed at once." 3
+fi
+# --role: the seat's plugin claims AGENT_SEAT_ROLE on its first prompt and declines a live
+# holder's role without a word, so the launch is proven only once the store shows the session
+# holding the role (the wait and the store read claude-tab.sh uses). A refused claim, or a
+# store that cannot be read, stops the session before the window goes, like a wrong model: a
+# seat that would run without its role must not run. Nothing recorded is the unproven exit 3,
+# window left open.
+if [ -n "$SESSION" ] && [ -n "$ROLE" ]; then
+  RRC=0; tab_ledger_assert_role "$ROLE" "$SESSION" || RRC=$?
+  case "$RRC" in
+    0) note "role $ROLE claimed by session $SESSION" ;;
+    4) stop_launched_session "$SESSION"
+       close_it
+       die "session $SESSION did not get role $ROLE: $ROLE_CLAIM_WHY. The window was closed and the session stopped; nothing is running for this launch. Free the role (close its holder, or claim it with agent-send --claim-role $ROLE --take-over) and launch again." 4 ;;
+    *) printf 'SESSION=%s\n' "$SESSION"
+       die "role $ROLE not proven: $ROLE_CLAIM_WHY. Window $WID is left open: look at it before relaunching, it may be running without its role." 3 ;;
+  esac
 fi
 if [ -n "$SESSION" ]; then
   if [ "$beacon" = 1 ]; then

@@ -483,6 +483,7 @@ test('the session is named after the tab title, so the window title is not the f
 
 test('--role puts AGENT_SEAT_ROLE in the launched window environment', async () => {
   await session('claude-opus-5-5');
+  await firstPrompt();
   const r = await tab(full('--role', 'lead'));
   assert.equal(r.code, 0, r.err);
   const args = await fs.readFile(path.join(stateDir, 'launch-args'), 'utf8');
@@ -491,6 +492,7 @@ test('--role puts AGENT_SEAT_ROLE in the launched window environment', async () 
 
 test('the launcher\'s numeric KITTY_WINDOW_ID goes in as AGENT_DISPATCHED_BY, for a package tab and a seat', async () => {
   await session('claude-opus-5-5');
+  await firstPrompt();
   let r = await tab(full('--role', 'lead'), { KITTY_WINDOW_ID: '4' });
   assert.equal(r.code, 0, r.err);
   let args = await fs.readFile(path.join(stateDir, 'launch-args'), 'utf8');
@@ -570,6 +572,19 @@ const windows = async ({ status = 'idle', pid = other.pid, sessionId = OLD_SESSI
   await fs.writeFile(path.join(stateDir, 'ls.json'), `[{"tabs":[{"windows":[{"id":${WID},"pid":${process.pid}},{"id":${OTHER_WID},"pid":${pid},"foreground_processes":${fg}}]}]}]`);
 };
 const retire = (id = OTHER_WID, env = {}) => tab(['--retire', String(id)], { CLAUDE_CODE_SESSION_ID: NEW_SESSION, KITTY_WINDOW_ID: String(WID), ...env });
+
+// What a plain --role seat does in its first prompt: the real UserPromptSubmit script
+// (hooks/claude/mailbox-inject.mjs) runs with AGENT_SEAT_ROLE in its environment and claims,
+// or refuses, the role in the launcher's store.
+const INJECT = fileURLToPath(new URL('../hooks/claude/mailbox-inject.mjs', import.meta.url));
+const firstPrompt = async ({ role = 'lead', session: sid = NEW_SESSION } = {}) => {
+  const lines = [
+    '#!/usr/bin/env bash',
+    `export AGENT_SEAT_ROLE=${JSON.stringify(role)} KITTY_WINDOW_ID=${WID} AGENT_SWITCHBOARD_DB=${JSON.stringify(dbFile())}`,
+    `printf '%s' ${JSON.stringify(JSON.stringify({ cwd, session_id: sid }))} | node ${JSON.stringify(INJECT)} >/dev/null 2>&1`,
+  ];
+  await fs.writeFile(path.join(stateDir, 'on-launch'), lines.join('\n') + '\n', { mode: 0o755 });
+};
 
 test('--help documents --retire, --reseat and the retire exit codes', async () => {
   const r = await tab(['--help']);
@@ -785,6 +800,69 @@ test('--reseat end to end: the prompt claims then retires, the launcher verifies
   assert.match(await fs.readFile(path.join(stateDir, 'closed'), 'utf8'), new RegExp(`id:${OTHER_WID}`));
   const [row] = await handoverRows();
   assert.equal(row.taker_session, NEW_SESSION);
+});
+
+// A plain --role launch is proven only when the store shows the session holding the role.
+test('--role: the seat claims the role in its first prompt, the launcher reads it from the store and exits 0', async () => {
+  await session('claude-opus-5-5');
+  await firstPrompt();
+  const r = await tab(full('--role', 'lead'));
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /role lead claimed by session new-session/);
+  assert.equal(await exists('closed'), false, 'a seat that holds its role keeps its window');
+  const held = await withStore((db) => db.get('SELECT session_id FROM seat_roles WHERE role = ?', 'lead'));
+  assert.equal(held.session_id, NEW_SESSION);
+});
+
+test('--role: a live seat holds the role, so the launch fails with the holder named and the window is closed', async () => {
+  await windows();
+  await oldHolder();
+  await session('claude-opus-5-5');
+  await firstPrompt();
+  const r = await tab(full('--role', 'lead'));
+  assert.equal(r.code, 4, r.err);
+  assert.match(r.err, new RegExp(`did not get role lead: role lead is held by live window ${OTHER_WID} \\(session ${OLD_SESSION}\\)`));
+  assert.match(r.err, /window was closed/);
+  assert.match(await fs.readFile(path.join(stateDir, 'closed'), 'utf8'), new RegExp(`id:${WID}`), 'no session is left running behind the refused launch');
+  const held = await withStore((db) => db.get('SELECT session_id FROM seat_roles WHERE role = ?', 'lead'));
+  assert.equal(held.session_id, OLD_SESSION, 'the live holder keeps its role');
+});
+
+test('--role: a role store that cannot be read fails the launch with the store error and closes the window', async () => {
+  await session('claude-opus-5-5');
+  await fs.writeFile(dbFile(), 'this is not a database, so no claim can be read from it\n'.repeat(200));
+  const r = await tab(full('--role', 'lead'));
+  assert.equal(r.code, 4, r.err);
+  assert.match(r.err, /did not get role lead: the role store could not be read \(.+\)/);
+  assert.match(await fs.readFile(path.join(stateDir, 'closed'), 'utf8'), new RegExp(`id:${WID}`));
+});
+
+test('--role: a claim that recorded nothing is the unproven exit 3, and the window is left open to look at', async () => {
+  await session('claude-opus-5-5');
+  const r = await tab(full('--role', 'lead'), { AGENT_ROLE_CLAIM_TRIES: '3' });
+  assert.equal(r.code, 3, r.err);
+  assert.match(r.err, /role lead not proven: session new-session has not claimed role lead and recorded no refusal/);
+  assert.match(r.err, new RegExp(`Window ${WID} is left open`));
+  assert.equal(await exists('closed'), false);
+});
+
+test('--role: a refusal the seat recorded for another role is not read as this launch\'s answer', async () => {
+  await session('claude-opus-5-5');
+  await withStore((db) => db.run('INSERT INTO seat_claim_refusals (session_id, role, ts, detail) VALUES (?, ?, ?, ?)', NEW_SESSION, 'other-role', Date.now(), 'role other-role is held by live window ' + OTHER_WID + ' (session x)'));
+  const r = await tab(full('--role', 'lead'), { AGENT_ROLE_CLAIM_TRIES: '2' });
+  assert.equal(r.code, 3, r.err);
+});
+
+test('seat-handover claim reports the claim, the holder and the refusal the session recorded', async () => {
+  const { claimRole, markClaimRefusal } = await import('../lib/seat-roles.mjs');
+  const ask = async (role, sid) => JSON.parse((await run('node', [path.join(path.dirname(SCRIPT), 'seat-handover.mjs'), 'claim', role, sid], { env: tabEnv() })).stdout);
+  assert.deepEqual(await ask('lead', NEW_SESSION), { claimed: false, holder: null, refusal: null }, 'no store yet is nothing recorded');
+  await withStore((db) => {
+    claimRole(db, { role: 'lead', sessionId: OLD_SESSION, windowId: OTHER_WID });
+    markClaimRefusal(db, NEW_SESSION, { role: 'lead', detail: 'role lead is held by live window ' + OTHER_WID + ' (session old-seat-session)' });
+  });
+  assert.deepEqual(await ask('lead', NEW_SESSION), { claimed: false, holder: { session: OLD_SESSION, window: String(OTHER_WID) }, refusal: 'role lead is held by live window ' + OTHER_WID + ' (session old-seat-session)' });
+  assert.equal((await ask('lead', OLD_SESSION)).claimed, true);
 });
 
 test('--reseat refuses before launching when the reseat rules file is missing', async () => {
