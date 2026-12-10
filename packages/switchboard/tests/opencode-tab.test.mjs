@@ -64,6 +64,7 @@ before(async () => {
       // reports success and leaves the row (as a delete that misses a store table does).
       'if [ "$1" = api ]; then',
       '  printf \'%s\\n\' "$*" >> "$state/api-calls"',
+      '  [ -f "$state/api-fail" ] && exit 1',
       '  exit 0',
       'fi',
       'if [ "$1" = session ]; then',
@@ -91,7 +92,7 @@ before(async () => {
       '        if [ -f "$state/ls-fail-after-launch" ] && [ -f "$state/launched" ]; then echo "Error: Failed to connect: Connection refused" >&2; exit 1; fi',
       '        if [ -f "$state/gone" ]; then echo "[]"; else printf \'%s\\n\' ' + JSON.stringify(lsJson) + '; fi ;;',
       '  @/launch) printf \'%s\\n\' "$@" > "$state/launch-args"; : > "$state/launched"; echo ' + WID + ' ;;',
-      '  @/close-window) printf \'%s\\n\' "$*" > "$state/closed" ;;',
+      '  @/close-window) printf \'%s\\n\' "$*" > "$state/closed"; [ -f "$state/close-noop" ] || : > "$state/gone" ;;',
       'esac',
       'exit 0',
       '',
@@ -114,7 +115,7 @@ after(async () => {
 // v2.0.29+ writes when the TUI starts in a directory, and that is the table the
 // shared resolver reads.
 beforeEach(async () => {
-  for (const f of ['launch-args', 'probe-calls', 'probe-session', 'session-calls', 'session-keep', 'probe-fail', 'probe-hang', 'probe-402-rc0', 'closed', 'nokitty', 'gone', 'ls-fail', 'ls-fail-after', 'ls-count', 'claim-calls', 'claim-rc', 'presence.json', 'ls-fail-after-launch', 'launched', 'api-calls', 'opencode-tab-launched.' + os.userInfo().uid]) {
+  for (const f of ['launch-args', 'probe-calls', 'probe-session', 'session-calls', 'session-keep', 'probe-fail', 'probe-hang', 'probe-402-rc0', 'closed', 'nokitty', 'gone', 'ls-fail', 'ls-fail-after', 'ls-count', 'claim-calls', 'claim-rc', 'presence.json', 'ls-fail-after-launch', 'launched', 'api-calls', 'api-fail', 'close-noop', 'opencode-tab-launched.' + os.userInfo().uid]) {
     await fs.rm(path.join(stateDir, f), { force: true });
   }
   await fs.rm(db, { force: true });
@@ -303,14 +304,106 @@ test('--role: a live seat holds the role, so the launch fails with the holder na
   assert.match(await fs.readFile(path.join(stateDir, 'closed'), 'utf8'), new RegExp(`id:${WID}`));
 });
 
-test('--role: a role store that cannot be read fails the launch with the store error and closes the window', async () => {
+test('--role: a role store that stays unreadable is the unproven exit 3 with the read error named, and the window stays open', async () => {
   await beacon(WID);
   addSession('ses_role', MODEL);
   await fs.writeFile(roleDb(), 'this is not a database, so no claim can be read from it\n'.repeat(200));
   const r = await tab([...full(), '--role', 'test-role'], roleEnv());
+  assert.equal(r.code, 3, r.err);
+  assert.match(r.err, /role test-role not proven: the role store could not be read \(.+\)/);
+  assert.equal(await exists('closed'), false, 'a seat that may hold its role is never closed on a read error');
+});
+
+// On a shared server the seat's plugin runs inside `opencode serve`, whose environment has no
+// AGENT_SEAT_ROLE (--env reaches only the client), so nothing there ever claims the role. The
+// launcher, which knows the session, the window and the role, makes the claim itself. These
+// tests do not run any claim of their own: the launcher alone has to produce it.
+const SERVER = 'http://127.0.0.1:4999';
+// No window has written a beacon yet, so the launcher records the one it needs.
+const noBeacons = () => fs.writeFile(path.join(stateDir, 'presence.json'), JSON.stringify({ beacons: [] }));
+const holderOf = (role = 'test-role') => {
+  const d = new DatabaseSync(roleDb(), { readOnly: true });
+  try { return d.prepare('SELECT session_id, window_id FROM seat_roles WHERE role = ?').get(role) ?? null; } finally { d.close(); }
+};
+const seedHolder = async (holder = 'ses_holder') => {
+  const { recordPresence } = await import('../lib/presence.mjs');
+  const { claimRole } = await import('../lib/seat-roles.mjs');
+  const { openStore } = await import('../lib/store.mjs');
+  process.env.AGENT_SWITCHBOARD_DB = roleDb();
+  try {
+    recordPresence({ sessionId: holder, cwd, windowId: HOLDER_WID, mailbox: true });
+    const store = openStore(roleDb());
+    try { claimRole(store, { role: 'test-role', sessionId: holder, cwd, windowId: HOLDER_WID }); } finally { store.close(); }
+  } finally {
+    delete process.env.AGENT_SWITCHBOARD_DB;
+  }
+};
+const presenceIds = async () => JSON.parse((await run(process.execPath, ['--input-type=module', '-e',
+  'const p = await import(process.argv[1]); console.log(JSON.stringify(p.readAllPresence().map((b) => b.sessionId)));',
+  fileURLToPath(new URL('../lib/presence.mjs', import.meta.url))], { env: isolatedEnv({ AGENT_SWITCHBOARD_DB: roleDb() }) })).stdout.trim());
+
+test('--role on a shared server: the launcher claims the role for the session it proved, and the launch is proven', async () => {
+  await noBeacons();
+  addSession('ses_role', MODEL);
+  const r = await tab([...full(), '--server', SERVER, '--role', 'test-role'], roleEnv());
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /role test-role claimed by session ses_role/);
+  const held = holderOf();
+  assert.equal(held?.session_id, 'ses_role');
+  assert.equal(String(held?.window_id), String(WID), 'the claim names the window the launcher opened');
+  assert.equal(await exists('closed'), false);
+});
+
+test('--role on a shared server: a live holder fails the launch, the server is told to stop the session, its beacon is gone, and the window is closed', async () => {
+  await noBeacons();
+  addSession('ses_role', MODEL);
+  await seedHolder();
+  const r = await tab([...full(), '--server', SERVER, '--role', 'test-role'], roleEnv());
   assert.equal(r.code, 4, r.err);
-  assert.match(r.err, /did not get role test-role: the role store could not be read \(.+\)/);
+  assert.match(r.err, new RegExp(`session ses_role did not get role test-role: role test-role is held by live window ${HOLDER_WID} \\(session ses_holder\\)`));
+  assert.match(await fs.readFile(path.join(stateDir, 'api-calls'), 'utf8'), new RegExp(`POST /api/session/ses_role/interrupt --server ${SERVER}`));
+  assert.deepEqual(await presenceIds(), ['ses_holder'], "only the live holder's beacon is left");
   assert.match(await fs.readFile(path.join(stateDir, 'closed'), 'utf8'), new RegExp(`id:${WID}`));
+  assert.equal(holderOf()?.session_id, 'ses_holder', 'the live holder keeps its role');
+});
+
+test('--role: a refused launch whose window stays open is the unproven exit 3 naming the window, not "nothing is running"', async () => {
+  await noBeacons();
+  addSession('ses_role', MODEL);
+  await seatClaim('ses_role', { holder: 'ses_holder' });
+  await fs.writeFile(path.join(stateDir, 'close-noop'), '');
+  const r = await tab([...full(), '--server', SERVER, '--role', 'test-role'], roleEnv());
+  assert.equal(r.code, 3, r.err);
+  assert.match(r.err, new RegExp(`window ${WID} is still open`));
+  assert.doesNotMatch(r.err, /nothing is running/);
+});
+
+test('--role: a session the server would not stop is not left behind a closed window; exit 3 names it and the command that stops it', async () => {
+  await noBeacons();
+  addSession('ses_role', MODEL);
+  await seatClaim('ses_role', { holder: 'ses_holder' });
+  await fs.writeFile(path.join(stateDir, 'api-fail'), '');
+  const r = await tab([...full(), '--server', SERVER, '--role', 'test-role'], roleEnv());
+  assert.equal(r.code, 3, r.err);
+  assert.match(r.err, /ses_role/);
+  assert.match(r.err, new RegExp(`api POST /api/session/ses_role/interrupt --server ${SERVER}`));
+  assert.equal(await exists('closed'), false, 'the window is the only way to see the session, so it stays');
+});
+
+// Naming the session, the launch beacon and CLOSE_WITH belong to every proven session, role or
+// no role: a launch that stops at exit 3 on its role leaves a window that --close can still close.
+test('--role: an unproven role leaves the session named, its beacon recorded and CLOSE_WITH printed', async () => {
+  await noBeacons();
+  addSession('ses_role', MODEL);
+  await withStubbedServer({}, async (stub, reg) => {
+    const r = await tab([...full(), '--role', 'test-role', '--seat-name', 'named seat'], roleEnv({ AGENT_SWITCHBOARD_OPENCODE_SERVICE: reg }));
+    assert.equal(r.code, 3, r.err);
+    assert.match(r.out, /^SESSION=ses_role$/m);
+    assert.match(r.out, new RegExp(`^CLOSE_WITH=.* --close ${WID}$`, 'm'));
+    assert.deepEqual(await presenceIds(), ['ses_role']);
+    assert.equal(stub.state.patches.length, 1);
+    assert.equal(stub.state.patches[0].body.title, 'named seat');
+  });
 });
 
 test('--role: a claim that recorded nothing is the unproven exit 3, and the window is left open to look at', async () => {

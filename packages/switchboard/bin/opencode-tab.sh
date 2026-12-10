@@ -350,17 +350,22 @@ close_it() {
 # So tell the server that owns the session to stop it, and drop its
 # beacon, before the window goes. A private server (`--standalone`) lives only
 # as long as its client, so there is nothing to ask and no API call to make.
+# Returns 1 when the server would not stop the session (it may still be running):
+# a caller that is about to close the window checks it, because a window closed
+# over a running session is the headless seat this function exists to prevent.
 stop_launched_session() { # $1 session id
+  local stopped=0
   [ -n "$1" ] || return 0
   if [ -n "$SERVER" ]; then
     "$LAUNCH" api POST "/api/session/$1/interrupt" --server "$SERVER" </dev/null >/dev/null 2>&1 \
-      || note "could not interrupt session $1 on $SERVER; stop it with '$LAUNCH api POST /api/session/$1/interrupt --server $SERVER'"
+      || { stopped=1; note "could not interrupt session $1 on $SERVER; stop it with '$LAUNCH api POST /api/session/$1/interrupt --server $SERVER'"; }
   fi
   node --input-type=module -e '
     const { releasePresence } = await import(process.argv[1]);
     releasePresence({ sessionId: process.argv[2] });
   ' "$PRESENCE_LIB" "$1" 2>/dev/null \
     || note "could not release the beacon of session $1; it ages out in 20 min"
+  return "$stopped"
 }
 
 # The session's own title — the field a session list shows, the phone's
@@ -462,23 +467,11 @@ if [ -n "$SESSION" ] && [ "$GOT" != "$WANT" ]; then
   close_it
   die "session $SESSION is on model $GOT but was launched as $MODEL — the window was closed at once." 3
 fi
-# --role: the seat's plugin claims AGENT_SEAT_ROLE on its first prompt and declines a live
-# holder's role without a word, so the launch is proven only once the store shows the session
-# holding the role (the wait and the store read claude-tab.sh uses). A refused claim, or a
-# store that cannot be read, stops the session before the window goes, like a wrong model: a
-# seat that would run without its role must not run. Nothing recorded is the unproven exit 3,
-# window left open.
-if [ -n "$SESSION" ] && [ -n "$ROLE" ]; then
-  RRC=0; tab_ledger_assert_role "$ROLE" "$SESSION" || RRC=$?
-  case "$RRC" in
-    0) note "role $ROLE claimed by session $SESSION" ;;
-    4) stop_launched_session "$SESSION"
-       close_it
-       die "session $SESSION did not get role $ROLE: $ROLE_CLAIM_WHY. The window was closed and the session stopped; nothing is running for this launch. Free the role (close its holder, or claim it with agent-send --claim-role $ROLE --take-over) and launch again." 4 ;;
-    *) printf 'SESSION=%s\n' "$SESSION"
-       die "role $ROLE not proven: $ROLE_CLAIM_WHY. Window $WID is left open: look at it before relaunching, it may be running without its role." 3 ;;
-  esac
-fi
+# The proven session is registered before the role is waited on: its presence beacon (the
+# launcher's own when the session wrote none), and its name in the session list. A launch that
+# stops on its role at exit 3 leaves its window open and running, and a window with no beacon
+# and no name cannot be told from any other; it must still be listed by --who and closable by
+# the CLOSE_WITH line below.
 if [ -n "$SESSION" ]; then
   if [ "$beacon" = 1 ]; then
     note "confirmed: presence beacon for window $WID, session $SESSION on $GOT"
@@ -492,6 +485,35 @@ if [ -n "$SESSION" ]; then
   else
     note "the session keeps opencode's title: --title has nothing after its 'opencode: ' prefix and --seat-name was not given"
   fi
+fi
+# --role: the launch is proven only once the store shows the session holding the role (the wait
+# and the store read claude-tab.sh uses). On a private server (--standalone) the seat's plugin
+# claims AGENT_SEAT_ROLE from its own environment on its first prompt and declines a live
+# holder's role without a word. On a shared server (--server) the plugin runs inside the server,
+# whose environment never held the role, so nothing there claims: the launcher makes the claim
+# for the session it proved, through the same function. A refused claim stops the session and
+# closes the window, like a wrong model: a seat that would run without its role must not run.
+# The close is read back, and a session the server would not stop keeps its window. Nothing
+# recorded, or a store that cannot be read, is the unproven exit 3, window left open.
+if [ -n "$SESSION" ] && [ -n "$ROLE" ]; then
+  [ -n "$SERVER" ] && tab_ledger_claim_for "$ROLE" "$SESSION" "$WID" "$CWD"
+  RRC=0; tab_ledger_assert_role "$ROLE" "$SESSION" || RRC=$?
+  case "$RRC" in
+    0) note "role $ROLE claimed by session $SESSION" ;;
+    4) if ! stop_launched_session "$SESSION"; then
+         printf 'SESSION=%s\nCLOSE_WITH=%s --close %s\n' "$SESSION" "$0" "$WID"
+         die "session $SESSION did not get role $ROLE: $ROLE_CLAIM_WHY. The server would not stop the session ($LAUNCH api POST /api/session/$SESSION/interrupt --server $SERVER stops it), so window $WID is left open rather than closed over a running session." 3
+       fi
+       if tab_ledger_close_confirmed "$WID"; then
+         die "session $SESSION did not get role $ROLE: $ROLE_CLAIM_WHY. The window was closed and the session stopped; nothing is running for this launch. Free the role (close its holder, or claim it with agent-send --claim-role $ROLE --take-over) and launch again." 4
+       fi
+       printf 'SESSION=%s\nCLOSE_WITH=%s --close %s\n' "$SESSION" "$0" "$WID"
+       die "session $SESSION did not get role $ROLE: $ROLE_CLAIM_WHY. The session was stopped, but window $WID is still open (kitty did not remove it after close-window, or did not answer): close it with $0 --close $WID." 3 ;;
+    *) printf 'SESSION=%s\nCLOSE_WITH=%s --close %s\n' "$SESSION" "$0" "$WID"
+       die "role $ROLE not proven: $ROLE_CLAIM_WHY. Window $WID is left open: look at it before relaunching, it may be running without its role." 3 ;;
+  esac
+fi
+if [ -n "$SESSION" ]; then
   printf 'SESSION=%s\n' "$SESSION"
   [ -n "$OUT" ] && printf 'OUT=%s\n' "$OUT"
   printf 'CLOSE_WITH=%s --close %s\n' "$0" "$WID"

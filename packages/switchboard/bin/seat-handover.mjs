@@ -17,6 +17,13 @@
 //       (a plain --role launch: did the seat's own first-prompt claim land,
 //       and if not, why did it say it did not). Exits 1 when the store
 //       cannot be read: that is the answer "store error", not "nothing recorded".
+//   seat-handover.mjs claim-as <role> <session> <window-id> <cwd>
+//       the claim itself, made for a session the launcher proved, by the same
+//       claimRoleOutcomeFromEnv a seat's own first prompt runs: the outcome
+//       object (outcome, role, detail, holder). For a shared server, whose
+//       plugin has no AGENT_SEAT_ROLE to claim from.
+// `claim` and `claim-as` print {error} on stdout when they fail, so a caller
+// parses one stream and never mixes stderr into it.
 //
 // A missing store answers as "nothing recorded"; it is never created here.
 import { checkHandover, markRetired, readHandoverDb, reseatState, roleClaimState } from '../lib/seat-handover.mjs';
@@ -39,11 +46,17 @@ try {
     out(readHandoverDb((db) => reseatState(db, { role: a[0], window: a[1], takerSession: a[2] }), { claimed: false, retired: false }));
   } else if (cmd === 'claim' && a.length === 2) {
     out(readHandoverDb((db) => roleClaimState(db, { role: a[0], sessionId: a[1] }), { claimed: false, holder: null, refusal: null }));
+  } else if (cmd === 'claim-as' && a.length === 4) {
+    const { claimRoleOutcomeFromEnv } = await import('../lib/agent-mailbox.mjs');
+    out(claimRoleOutcomeFromEnv({
+      role: a[0], sessionId: a[1], windowId: /^\d+$/.test(a[2]) ? Number(a[2]) : null, cwd: a[3], stderr: { write: () => {} },
+    }));
   } else {
-    process.stderr.write('usage: seat-handover.mjs check <window> <taker> | holder <role> | retired <id> | verify <role> <window> <taker> | claim <role> <session>\n');
+    process.stderr.write('usage: seat-handover.mjs check <window> <taker> | holder <role> | retired <id> | verify <role> <window> <taker> | claim <role> <session> | claim-as <role> <session> <window> <cwd>\n');
     process.exit(2);
   }
 } catch (e) {
+  if (cmd === 'claim' || cmd === 'claim-as') out({ error: e.message });
   process.stderr.write(`seat-handover: ${e.message}\n`);
   process.exit(1);
 }

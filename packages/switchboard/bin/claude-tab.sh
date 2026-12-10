@@ -445,16 +445,26 @@ fi
 # declines without a word to take a live holder's role, so a seat could run for hours with
 # no role and every notice to role:NAME missing it. The launch is only proven once the store
 # says the session holds the role, the same wait and the same store read as --reseat. A claim
-# that was refused (or a store that cannot be read) closes the window, as a wrong model does:
-# a seat that was not meant to run without its role must not run. Nothing recorded at all
-# is the unproven exit 3, window left open.
+# that was refused (a live holder, a closed seat) closes the window, as a wrong model does, and
+# only once kitty no longer lists it: a seat that was not meant to run without its role must not
+# run. Nothing recorded, a store that cannot be read, and a --resume run (never closed) are the
+# unproven exit 3, window left open.
 if [ -n "$ROLE" ] && [ -z "$RESEAT" ] && [ -n "$GOT" ] && { [ "$RC" = 0 ] || [ "$BRIDGE" = 1 ]; }; then
   ROLE_SESSION=$(basename "$SESSION" .jsonl)
   RRC=0; tab_ledger_assert_role "$ROLE" "$ROLE_SESSION" || RRC=$?
   case "$RRC" in
     0) note "role $ROLE claimed by session $ROLE_SESSION" ;;
-    4) close_it
-       die "session $ROLE_SESSION did not get role $ROLE: $ROLE_CLAIM_WHY. The window was closed; nothing is running for this launch. Free the role (close its holder, or claim it with agent-send --claim-role $ROLE --take-over) and launch again." 4 ;;
+    4) # A resumed seat has a history of its own and may already be at work; a refused claim
+       # never closes it. Exit 3 names the reason and leaves the window to the one who resumed it.
+       if [ -n "$RESUME" ]; then
+         printf 'SESSION=%s\n' "$SESSION"
+         die "resumed session $ROLE_SESSION did not get role $ROLE: $ROLE_CLAIM_WHY. Window $WID is left open: a resumed seat is never closed by a refused claim. Free the role (close its holder, or claim it with agent-send --claim-role $ROLE --take-over) and claim it from that window." 3
+       fi
+       if tab_ledger_close_confirmed "$WID"; then
+         die "session $ROLE_SESSION did not get role $ROLE: $ROLE_CLAIM_WHY. The window was closed; nothing is running for this launch. Free the role (close its holder, or claim it with agent-send --claim-role $ROLE --take-over) and launch again." 4
+       fi
+       printf 'SESSION=%s\n' "$SESSION"
+       die "session $ROLE_SESSION did not get role $ROLE: $ROLE_CLAIM_WHY. The launch is refused, but window $WID is still open (kitty did not remove it after close-window, or did not answer): it may be running without its role. Close it by hand (kitty @ close-window --match id:$WID)." 3 ;;
     *) printf 'SESSION=%s\n' "$SESSION"
        die "role $ROLE not proven: $ROLE_CLAIM_WHY. Window $WID is left open: look at it before relaunching, it may be running without its role." 3 ;;
   esac

@@ -26,7 +26,12 @@
 #                                                retried while kitty does not answer
 #   tab_ledger_assert_role <role> <session>      --role: wait for the store to show the session
 #                                                holding the role; 0 held, 4 refused (ROLE_CLAIM_WHY),
-#                                                3 nothing recorded in time
+#                                                3 nothing recorded or the store unreadable in time
+#   tab_ledger_claim_for <role> <session> <window> <cwd>
+#                                                make the claim for a session whose own plugin cannot
+#                                                (a shared server has no AGENT_SEAT_ROLE)
+#   tab_ledger_close_confirmed <id>              close a window this launcher opened and read back
+#                                                that kitty no longer lists it; 1 when it still does
 #   tab_ledger_add_row <id> <pid> <title> <cwd> <brief-ref>
 #                                                record a launched window and claim its brief
 #
@@ -452,33 +457,75 @@ tab_ledger_die_unproven() { # $1 = id
   die "window $1 was launched, but kitty remote control did not answer after it (${KITTY_LS_MSG:-no answer}), so its start is not proven. Do not relaunch and do not fall back to headless: the tab is open, recorded with an unknown pid and its brief claimed. Look at the window, or run --list once kitty answers." 3
 }
 
-# A plain --role launch: did the seat's own first-prompt claim of AGENT_SEAT_ROLE
-# land? Reads the store (bin/seat-handover.mjs claim), never the seat's words,
-# once the session is proven started: the claim runs before the first turn, so
-# the answer is normally there on the first read. Sets ROLE_CLAIM_WHY, and
-# returns
+# A plain --role launch: did the claim of AGENT_SEAT_ROLE land? Reads the store
+# (bin/seat-handover.mjs claim), never the seat's words, once the session is
+# proven started: the claim runs before the first turn, so the answer is
+# normally there on the first read. Sets ROLE_CLAIM_WHY, and returns
 #   0  the session holds the role
-#   4  it does not, and the session said why (a live holder, a closed seat, an
-#      invalid name) or the role store cannot be read: the caller closes the
-#      window and refuses the launch
-#   3  nothing recorded within AGENT_ROLE_CLAIM_TRIES reads (default 15, two
-#      seconds apart): the claim hook may not be installed, or the store failed
-#      under it; the caller leaves the window open, as --reseat does
+#   4  it does not, and the claim said why and recorded it: a live holder, a
+#      closed seat or an invalid name. The caller closes the window and refuses
+#      the launch.
+#   3  nothing recorded within AGENT_ROLE_CLAIM_TRIES reads (a positive integer,
+#      default 15, two seconds apart), or every read failed: the claim script
+#      may not be installed, or the store failed under it. The caller leaves the
+#      window open, as --reseat does. A read that fails is retried like any
+#      other (a store that is busy for one read is not a seat without its
+#      role), so one bad read never closes a window that may hold the role.
 # The same bounded wait --reseat uses for its claim, on the same store read.
 tab_ledger_assert_role() { # $1 = role, $2 = session id
-  local i verdict tries="${AGENT_ROLE_CLAIM_TRIES:-15}"
+  local i rc verdict read_err="" tries="${AGENT_ROLE_CLAIM_TRIES:-15}"
+  case "$tries" in ''|*[!0-9]*) tries=15 ;; *) tries=$((10#$tries)) ;; esac
+  [ "$tries" -gt 0 ] || tries=15
   ROLE_CLAIM_WHY=""
   for i in $(seq 1 "$tries"); do
-    # stderr joins stdout: on success the reader prints only JSON, on failure its one error line.
-    if ! verdict=$(node "$HERE/seat-handover.mjs" claim "$1" "$2" 2>&1); then
-      ROLE_CLAIM_WHY="the role store could not be read ($(printf '%s' "$verdict" | head -c 300)), so whether session $2 holds role $1 cannot be told"
-      return 4
+    # The reader's stdout only: a warning node prints on stderr must not turn the JSON into
+    # something that does not parse. A reader that fails prints {error} on stdout.
+    rc=0; verdict=$(node "$HERE/seat-handover.mjs" claim "$1" "$2" 2>/dev/null) || rc=$?
+    if [ "$rc" = 0 ] && printf '%s' "$verdict" | jq -e 'type == "object" and has("claimed")' >/dev/null 2>&1; then
+      read_err=""
+      [ "$(printf '%s' "$verdict" | jq -r '.claimed')" = true ] && return 0
+      ROLE_CLAIM_WHY=$(printf '%s' "$verdict" | jq -r '.refusal // empty')
+      [ -n "$ROLE_CLAIM_WHY" ] && return 4
+    else
+      read_err=$(printf '%s' "$verdict" | jq -r '.error // empty' 2>/dev/null | head -c 300)
+      [ -n "$read_err" ] || read_err="the reader exited $rc and printed no answer"
     fi
-    [ "$(printf '%s' "$verdict" | jq -r '.claimed // false')" = true ] && return 0
-    ROLE_CLAIM_WHY=$(printf '%s' "$verdict" | jq -r '.refusal // empty')
-    [ -n "$ROLE_CLAIM_WHY" ] && return 4
     [ "$i" -lt "$tries" ] && sleep 2
   done
-  ROLE_CLAIM_WHY="session $2 has not claimed role $1 and recorded no refusal in $((tries * 2)) s"
+  if [ -n "$read_err" ]; then
+    ROLE_CLAIM_WHY="the role store could not be read ($read_err), so whether session $2 holds role $1 cannot be told"
+  else
+    ROLE_CLAIM_WHY="session $2 has not claimed role $1 and recorded no refusal in $((tries * 2)) s"
+  fi
   return 3
+}
+
+# The claim, made by the launcher for a session it proved. A seat's own claim
+# reads AGENT_SEAT_ROLE in the seat's process; on a shared server the process
+# that would claim is the server, which never saw the role, so nothing claims
+# and the wait in tab_ledger_assert_role would only time out. The outcome (a
+# claim, or the refusal with its reason) lands in the store, where
+# tab_ledger_assert_role reads it; this prints nothing and always returns 0.
+tab_ledger_claim_for() { # $1 = role, $2 = session id, $3 = window id, $4 = cwd
+  node "$HERE/seat-handover.mjs" claim-as "$1" "$2" "$3" "$4" </dev/null >/dev/null 2>&1 || true
+}
+
+# Close a window this launcher opened, and read back from kitty that it is
+# gone: close-window exits 0 for a window that stays, and the caller's message
+# "nothing is running" must not rest on an exit status. 0 when kitty no longer
+# lists the window (its row and brief claim are dropped); 1 when it is still
+# listed or kitty cannot be asked, and the row stays so --close can still find it.
+tab_ledger_close_confirmed() { # $1 = window id
+  local id="$1" n rc
+  kitty @ close-window --match "id:$id" 2>/dev/null || true
+  for n in 1 2 3 4 5; do
+    rc=0; win_record "$id" fresh || rc=$?
+    if [ "$rc" = 1 ]; then
+      sed -i "/^$id /d" "$STATE" 2>/dev/null || true
+      claim_cli --release-owner "kitty:$id" >/dev/null 2>&1 || true
+      return 0
+    fi
+    [ "$n" -lt 5 ] && sleep 1
+  done
+  return 1
 }
