@@ -42,6 +42,8 @@
 //     processes that name different sessions are ambiguous.
 //   - An unreadable store means "cannot tell": the caller keeps its older
 //     directory-based behaviour, and one stderr line says so (warnDegraded).
+//     A store that another process is only writing is not unreadable: the read
+//     waits for its lock (busyTimeoutMs, lib/store.mjs) before it is called so.
 //
 // Library: resolveWindowSession(win, opts). CLI (used by tab-state.sh):
 //   opencode-client-session.mjs --db <file> --window <id> [--wpid N] [--proc-dir D]
@@ -55,6 +57,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { isMainModule } from './cli-entry.mjs';
 import { bootTimeMs, procStat, processStartMs } from './presence.mjs';
+import { busyTimeoutMs } from './store.mjs';
 
 const require = createRequire(import.meta.url);
 const isBun = typeof process !== 'undefined' && !!process.versions?.bun;
@@ -153,14 +156,22 @@ export const startMsOf = (pid, { procDir = '/proc' } = {}) => {
   return st && boot != null ? processStartMs(boot, st.start) : null;
 };
 
+// The store is opencode's, not ours: it may be writing while we read, so a read
+// that meets its lock waits (lib/store.mjs's rule, the same busyTimeoutMs) and
+// then answers the store's state. Without it the read threw "database is
+// locked" at once, and a caller that read a throw as the tab's state reported a
+// change that never happened.
 const openDb = (file) => {
+  const busyMs = busyTimeoutMs();
   if (isBun) {
     const { Database } = require('bun:sqlite');
     const d = new Database(file, { readonly: true });
+    d.run(`PRAGMA busy_timeout = ${busyMs};`);
     return { all: (sql, ...p) => d.query(sql).all(...p), close: () => d.close() };
   }
   const { DatabaseSync } = require('node:sqlite');
   const d = new DatabaseSync(file, { readOnly: true });
+  d.exec(`PRAGMA busy_timeout = ${busyMs};`);
   return { all: (sql, ...p) => d.prepare(sql).all(...p), close: () => d.close() };
 };
 

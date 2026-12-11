@@ -23,7 +23,11 @@
 # never the newest session in the directory). Then the newest decisive
 # `session_message` row for it (`idle`, `user`, `assistant` or `shell`) decides
 # idle/busy, and `lines` is the highest `seq` in that session: the counter a
-# send proof watches grow.
+# send proof watches grow. opencode may be writing while this reads, so both
+# reads wait for its lock (busy_timeout, the same value as lib/store.mjs): a
+# caught lock is a wait, never a state. A store that still cannot be read is
+# "cannot tell": one read reports unknown reason=opencode-store-unreadable, and
+# --watch keeps the last state it could read and prints no transition.
 #
 # A window that is neither is state=unknown reason=no-session-file, and the
 # caller falls back to the screen (the spinner), which is the weaker proof.
@@ -192,6 +196,13 @@ read_claude_state() {
 # TOOL, SESSION, SOURCE, LINES, AGE_S, REASON, LINK_REASON, JOBS_COUNT and
 # JOBS_JSON on success and returns 0; on any miss it returns 1 having touched
 # NOTHING, so the caller's own reason (cwd-mismatch, no-session-file) stands.
+# OC_UNREADABLE is 1 when the miss was "the store could not be read" (a writer
+# still held it past the busy timeout, or the file is not a readable store): the
+# caller reports that as "cannot tell", never as this tab's state.
+#
+# A store another process is writing is not a miss anybody can act on: both
+# reads below wait for the lock (busy_timeout, the same value and default as
+# lib/store.mjs), so a caught lock costs a wait, not a report.
 #
 # Which session: the one the window's OpenCode client is proven to host
 # (lib/opencode-client-session.mjs): the client's `--session <id>`, or its
@@ -212,6 +223,7 @@ read_claude_state() {
 # arms a long shell writes one after its `idle` and stays idle. `lines` is
 # MAX(seq), the counter a send proof grows past.
 read_opencode_state() {
+  OC_UNREADABLE=0
   [ -n "${OPENCODE_TAB_DB:-}" ] && [ -r "$OPENCODE_TAB_DB" ] || return 1
   command -v node >/dev/null 2>&1 || return 1
   # The resolver's one `opencode-client-session:` line (an unreadable store: the
@@ -224,9 +236,12 @@ read_opencode_state() {
   oc_rc=$?
   grep '^opencode-client-session: ' "$oc_err" >&2 || true
   rm -f "$oc_err"
-  [ "$oc_rc" = 0 ] || return 1
+  if [ "$oc_rc" != 0 ]; then OC_UNREADABLE=1; return 1; fi # the resolver itself could not run
   [ "$(printf '%s' "$RES" | jq -r '.client // false' 2>/dev/null)" = true ] || return 1
-  [ "$(printf '%s' "$RES" | jq -r '.unreadable // false' 2>/dev/null)" != true ] || return 1
+  if [ "$(printf '%s' "$RES" | jq -r '.unreadable // false' 2>/dev/null)" = true ]; then
+    OC_UNREADABLE=1
+    return 1
+  fi
   OC_SID=$(printf '%s' "$RES" | jq -r '.id // empty' 2>/dev/null)
   if [ -z "$OC_SID" ]; then
     STATE=unknown; TOOL="-"; LINES=0; AGE_S=0; SOURCE=""; SESSION=""; LINK_REASON=""
@@ -238,7 +253,14 @@ read_opencode_state() {
 process.emitWarning = () => {};
 const { DatabaseSync } = require('node:sqlite');
 const [db, sid] = process.argv.slice(2);
+// The store's own busy timeout (lib/store.mjs busyTimeoutMs, the same env var
+// and 5 s default): opencode may be writing while this reads, and a lock this
+// read waits out is not the tab's state. Kept in step by hand because this runs
+// as a here-doc, with no import of that module.
+const raw = String(process.env.AGENT_SWITCHBOARD_BUSY_TIMEOUT_MS ?? '').trim();
+const busyMs = /^\d+$/.test(raw) ? Number(raw) : 5000;
 const d = new DatabaseSync(db, { readOnly: true });
+d.exec(`PRAGMA busy_timeout = ${busyMs};`);
 const s = d.prepare('SELECT id, time_idle FROM session_v2 WHERE id = ? AND parent_id IS NULL').get(sid);
 if (!s) process.exit(1);
 const rows = d
@@ -276,9 +298,9 @@ if (state === 'busy') {
 }
 console.log([state, tool, ts, s.id, lines].join('\t'));
 JS
-) || return 1
+  ) || { OC_UNREADABLE=1; return 1; } # the state read itself could not run
   OC_STATE=$(printf '%s' "$OC" | cut -f1)
-  [ -n "$OC_STATE" ] || return 1
+  if [ -z "$OC_STATE" ]; then OC_UNREADABLE=1; return 1; fi
   STATE="$OC_STATE"
   TOOL=$(printf '%s' "$OC" | cut -f2); [ -n "$TOOL" ] || TOOL="-"
   OC_TS=$(printf '%s' "$OC" | cut -f3)
@@ -303,13 +325,28 @@ no_record() {
   JOBS_COUNT="unknown"; JOBS_JSON='"unknown"'
 }
 
+# The store could not be read at all (a writer held it past the busy timeout, or
+# the file is not a readable store): "cannot tell", named apart from the
+# ordinary no-session-file, so a caller never reads it as an unproven tab.
+no_store() {
+  STATE=unknown; TOOL="-"; REASON="opencode-store-unreadable"; LINES=0; AGE_S=0
+  SOURCE=""; SESSION=""; LINK_REASON=""
+  JOBS_COUNT="unknown"; JOBS_JSON='"unknown"'
+}
+
 if [ "$WATCH" != 1 ]; then
-  if read_claude_state || read_opencode_state; then :; else no_record; fi
+  if read_claude_state || read_opencode_state; then
+    :
+  elif [ "${OC_UNREADABLE:-0}" = 1 ]; then
+    no_store
+  else
+    no_record
+  fi
   report_state
   exit 0
 fi
 
-PREV=""
+PREV=""; UNREADABLE_NOTED=""
 while :; do
   wrc=0
   window_info || wrc=$?
@@ -330,7 +367,22 @@ while :; do
     sleep "$wait_s"
     continue
   fi
-  if read_claude_state || read_opencode_state; then :; else no_record; fi
+  if read_claude_state || read_opencode_state; then
+    UNREADABLE_NOTED=""
+  elif [ "${OC_UNREADABLE:-0}" = 1 ]; then
+    # A store this read could not use is "cannot tell", not this tab's new
+    # state: keep the last state it could read and print nothing, so a lock is
+    # never reported as a transition. One stderr line per streak says why, so a
+    # store that stays unreadable is not silent.
+    if [ -z "$UNREADABLE_NOTED" ]; then
+      note "opencode.db could not be read; keeping the last state until it can"
+      UNREADABLE_NOTED=1
+    fi
+    sleep "$INTERVAL"
+    continue
+  else
+    no_record
+  fi
   SNAP="$STATE $TOOL ${REASON:-$LINK_REASON}"
   if [ "$SNAP" != "$PREV" ]; then
     report_state
