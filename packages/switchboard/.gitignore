@@ -1,1 +1,6 @@
 node_modules/
+# The runtime store's files. This package is the switchboard's default home, so the store is
+# written here; ignored, it never counts as an uncommitted edit (tests/store-ignored.test.mjs).
+state.db
+state.db-wal
+state.db-shm
