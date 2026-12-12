@@ -207,7 +207,8 @@ const usage = () => `Usage:
                 "pending: row <id>; check with agent-send --status --id <id>"
   --read        print this session's unacked inbox rows, including the queues of
                 the roles it holds, and ack them (inbox read;
-                the session is CLAUDE_CODE_SESSION_ID unless --as names it)
+                the session is this shell's own -- CLAUDE_CODE_SESSION_ID, else
+                a well-formed OPENCODE_SESSION_ID -- unless --as names it)
   --cancel      withdraw one queued row so a later drain cannot deliver it. --id
                 is enough: the row's own recipient is used, whatever --to says
                 (exit 13: already delivered or withdrawn, 14: no such row)
@@ -680,7 +681,7 @@ const main = (argv) => {
   // sessions get theirs injected at the next prompt).
   if (read) {
     if (to != null || text != null || file != null || mode != null || cancel) die('--read takes only --as');
-    const sessionId = asSession ?? process.env.CLAUDE_CODE_SESSION_ID ?? null;
+    const sessionId = asSession ?? senderSessionIdFromEnv();
     if (sessionId == null) die('--read needs --as <session-id> outside a host-agent session');
     const found = readInbox(sessionId, {});
     for (const { key, row } of found) {
@@ -715,7 +716,7 @@ const main = (argv) => {
   if (releaseRoleName != null) {
     if (to != null || text != null || file != null || mode != null || cancel || claimRoleName != null || takeOver) die('--release-role takes only --as');
     try { validateRoleName(releaseRoleName); } catch (e) { die(e.message); }
-    const sessionId = asSession ?? process.env.CLAUDE_CODE_SESSION_ID ?? null;
+    const sessionId = asSession ?? senderSessionIdFromEnv();
     if (sessionId == null) die('--release-role needs --as <session-id> outside a host-agent session');
     const outcome = withRolesDb((db) => releaseRole(db, { role: releaseRoleName, sessionId }));
     if (outcome.holder) {
@@ -728,7 +729,7 @@ const main = (argv) => {
   if (claimRoleName != null) {
     if (to != null || text != null || file != null || mode != null || cancel) die('--claim-role takes only --as');
     try { validateRoleName(claimRoleName); } catch (e) { die(e.message); }
-    const sessionId = asSession ?? process.env.CLAUDE_CODE_SESSION_ID ?? null;
+    const sessionId = asSession ?? senderSessionIdFromEnv();
     if (sessionId == null) die('--claim-role needs --as <session-id> outside a host-agent session');
     const wid = senderWindowId();
     const runClaim = () => withRolesDb((db) => {
