@@ -222,32 +222,33 @@ const liveHolder = (proc, role = 'lane-one') => {
   beaconWithHost(proc, OTHER, 300, Date.now() - 30 * MIN);
 };
 
-test('--take-over does not bypass a close with no proof (exit 11, the holder keeps the role)', (t) => {
+test('--take-over never displaces a live holder, so a close with no proof cannot be forced either (exit 11)', (t) => {
   const proc = fakeProc(t);
   finishedAt(proc);
   liveHolder(proc);
   const r = send([...claimArgs(), '--take-over'], procEnv(proc));
   assert.equal(r.status, 11, `${r.stdout}${r.stderr}`);
-  assert.match(r.stderr, /a resume is not proven/);
+  // The live-holder refusal is the first line of defence now, so it answers here
+  // rather than the resume-proof message: a take-over displaces a dead seat only,
+  // and the holder keeps the role either way.
+  assert.match(r.stderr, /a take-over displaces a dead seat, never a live one/);
   assert.equal(withDb((db) => roleHolder(db, 'lane-one')).session_id, OTHER);
 });
 
-test('--take-over with proof reopens the seat and hands the live holder over', (t) => {
+test('--take-over with proof reopens the seat and takes a dead holder\'s role', (t) => {
   const proc = fakeProc(t);
   const closedAt = finishedAt(proc);
   beaconWithHost(proc, SID, 200, closedAt + MIN);
-  liveHolder(proc);
-  const plain = send(claimArgs(), procEnv(proc));
-  assert.equal(plain.status, 11, 'the live holder still needs --take-over');
-  assert.match(plain.stderr, /held by live window/);
-  const r = send([...claimArgs(), '--take-over'], procEnv(proc));
+  // The holder is gone: its role row is there, no beacon names it.
+  withDb((db) => claimRole(db, { role: 'lane-one', sessionId: OTHER, cwd: '/repo/two' }));
+  const r = send([...claimArgs(), '--take-over', '--expect-holder', OTHER], procEnv(proc));
   assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
   assert.match(r.stderr, /reopened after its LOKA-DONE/);
   assert.match(r.stderr, /took over from ses_other/);
   assert.equal(withDb((db) => roleHolder(db, 'lane-one')).session_id, SID);
 });
 
-test('after a reopen another session still needs --take-over', (t) => {
+test('after a reopen a live holder is never displaced, with or without --take-over', (t) => {
   const proc = fakeProc(t);
   const closedAt = finishedAt(proc);
   beaconWithHost(proc, SID, 200, closedAt + MIN);
@@ -261,8 +262,9 @@ test('after a reopen another session still needs --take-over', (t) => {
   const taken = spawnSync(process.execPath, [SEND, '--claim-role', 'lane-one', '--take-over', '--as', OTHER], {
     encoding: 'utf8', cwd: tmp, env: childEnv(procEnv(proc)), timeout: 30_000,
   });
-  assert.equal(taken.status, 0, `${taken.stdout}${taken.stderr}`);
-  assert.equal(withDb((db) => roleHolder(db, 'lane-one')).session_id, OTHER);
+  assert.equal(taken.status, 11, `${taken.stdout}${taken.stderr}`);
+  assert.match(taken.stderr, /a take-over displaces a dead seat, never a live one/);
+  assert.equal(withDb((db) => roleHolder(db, 'lane-one')).session_id, SID);
 });
 
 test('a busy store ends --claim-role with one line, not a stack trace', () => {
