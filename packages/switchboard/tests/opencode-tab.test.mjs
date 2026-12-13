@@ -10,9 +10,10 @@
 import './helpers/isolate-setup.mjs';
 import { test, before, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,6 +27,11 @@ const WID = 992001;
 const MODEL = 'opencode/muse-spark-1.3-contributor-free';
 
 let binDir, stateDir, cwd, brief, db, launcher;
+// A `--server` is probed before the tab opens, so the fixtures that only need
+// "some shared server" point at a stub that answers 401 to every request: any
+// HTTP answer means alive, and a stub with no credentials is the 401 case.
+let SERVER;
+let probeStub;
 
 before(async () => {
   binDir = await fs.mkdtemp(path.join(os.tmpdir(), 'octab-bin-'));
@@ -77,7 +83,6 @@ before(async () => {
     ].join('\n'),
     { mode: 0o755 },
   );
-  const lsJson = `[{"tabs":[{"windows":[{"id":${WID},"pid":${process.pid}}]}]}]`;
   await fs.writeFile(
     path.join(binDir, 'kitty'),
     [
@@ -90,7 +95,10 @@ before(async () => {
       '        if [ -f "$state/ls-fail-after" ]; then n=$(cat "$state/ls-count" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$state/ls-count"; [ "$n" -gt "$(cat "$state/ls-fail-after")" ] && { echo "Error: Failed to connect: Connection refused" >&2; exit 1; }; fi',
       // ls-fail-after-launch: every read after the launch gets no answer.
       '        if [ -f "$state/ls-fail-after-launch" ] && [ -f "$state/launched" ]; then echo "Error: Failed to connect: Connection refused" >&2; exit 1; fi',
-      '        if [ -f "$state/gone" ]; then echo "[]"; else printf \'%s\\n\' ' + JSON.stringify(lsJson) + '; fi ;;',
+      // window-pid N: the window serves another pid, so a test can make the
+      // process it launched look dead while kitty still lists the window.
+      '        p=$(cat "$state/window-pid" 2>/dev/null || echo ' + process.pid + ')',
+      '        if [ -f "$state/gone" ]; then echo "[]"; else printf \'[{"tabs":[{"windows":[{"id":' + WID + ',"pid":%s}]}]}]\\n\' "$p"; fi ;;',
       '  @/launch) printf \'%s\\n\' "$@" > "$state/launch-args"; : > "$state/launched"; echo ' + WID + ' ;;',
       '  @/close-window) printf \'%s\\n\' "$*" > "$state/closed"; [ -f "$state/close-noop" ] || : > "$state/gone" ;;',
       'esac',
@@ -105,9 +113,12 @@ before(async () => {
     `#!/usr/bin/env bash\ncat ${JSON.stringify(path.join(stateDir, 'presence.json'))} 2>/dev/null\n`,
     { mode: 0o755 },
   );
+  probeStub = await startStubServer({});
+  SERVER = probeStub.url;
 });
 
 after(async () => {
+  await probeStub.close();
   for (const d of [binDir, stateDir, cwd]) await fs.rm(d, { recursive: true, force: true });
 });
 
@@ -115,7 +126,7 @@ after(async () => {
 // v2.0.29+ writes when the TUI starts in a directory, and that is the table the
 // shared resolver reads.
 beforeEach(async () => {
-  for (const f of ['launch-args', 'probe-calls', 'probe-session', 'session-calls', 'session-keep', 'probe-fail', 'probe-hang', 'probe-402-rc0', 'closed', 'nokitty', 'gone', 'ls-fail', 'ls-fail-after', 'ls-count', 'claim-calls', 'claim-rc', 'presence.json', 'ls-fail-after-launch', 'launched', 'api-calls', 'api-fail', 'close-noop', 'opencode-tab-launched.' + os.userInfo().uid]) {
+  for (const f of ['launch-args', 'probe-calls', 'probe-session', 'session-calls', 'session-keep', 'probe-fail', 'probe-hang', 'probe-402-rc0', 'closed', 'nokitty', 'gone', 'ls-fail', 'ls-fail-after', 'ls-count', 'claim-calls', 'claim-rc', 'presence.json', 'ls-fail-after-launch', 'launched', 'api-calls', 'api-fail', 'close-noop', 'window-pid', 'opencode-tab-launched.' + os.userInfo().uid]) {
     await fs.rm(path.join(stateDir, f), { force: true });
   }
   await fs.rm(db, { force: true });
@@ -318,7 +329,9 @@ test('--role: a role store that stays unreadable is the unproven exit 3 with the
 // AGENT_SEAT_ROLE (--env reaches only the client), so nothing there ever claims the role. The
 // launcher, which knows the session, the window and the role, makes the claim itself. These
 // tests do not run any claim of their own: the launcher alone has to produce it.
-const SERVER = 'http://127.0.0.1:4999';
+// SERVER is the 401 stub started in `before`: a shared server has to answer the
+// pre-flight probe, and a 401 proves it is up without giving the launcher a
+// usable API.
 // No window has written a beacon yet, so the launcher records the one it needs.
 const noBeacons = () => fs.writeFile(path.join(stateDir, 'presence.json'), JSON.stringify({ beacons: [] }));
 const holderOf = (role = 'test-role') => {
@@ -493,7 +506,7 @@ const presenceStore = async () => {
 
 test('a variant mismatch stops the session it launched: interrupt on its server, beacon released, then the window closes', async () => {
   const store = await presenceStore();
-  const server = 'http://127.0.0.1:4999';
+  const server = SERVER;
   try {
     await beacon(WID);
     addSession('ses_badvar', MODEL, { variant: 'high' });
@@ -681,10 +694,10 @@ test('--no-probe skips the probe', async () => {
 test('--server URL launches on that server and not --standalone; the default launch stays --standalone', async () => {
   await beacon(WID);
   addSession('ses_new', MODEL);
-  const r = await tab([...full(), '--server', 'http://127.0.0.1:49374']);
+  const r = await tab([...full(), '--server', SERVER]);
   assert.equal(r.code, 0, r.err);
   const args = await fs.readFile(path.join(stateDir, 'launch-args'), 'utf8');
-  assert.match(args, /^mini\n--server\nhttp:\/\/127\.0\.0\.1:49374\n--model\n/m);
+  assert.match(args, new RegExp(`^mini\\n--server\\n${SERVER.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\n--model\\n`, 'm'));
   assert.doesNotMatch(args, /--standalone/);
   await fs.rm(path.join(stateDir, 'launch-args'));
   const r2 = await tab(full());
@@ -697,6 +710,94 @@ test('--server takes a http(s) URL: a bare word is refused', async () => {
   assert.equal(r.code, 1);
   assert.match(r.err, /--server takes a http\(s\) URL/);
   assert.equal(await exists('launch-args'), false);
+});
+
+// ---- the shared server is probed before a tab is pointed at it ----
+//
+// 2026-12-12T03:21:03Z: a launch attached a tab to a server that had stopped
+// answering, the TUI exited on "Could not reach server ...", and kitty closed
+// the window under the launcher, which reported exit 3. The server is asked one
+// bounded question (GET /api/debug/location, 2 s) before the tab opens: any HTTP
+// answer means alive, a connection that never answered means nothing launches.
+
+const reEsc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// A port nothing listens on: bind one, read it, close it.
+const closedPort = async () => {
+  const srv = net.createServer();
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const { port } = srv.address();
+  await new Promise((resolve) => srv.close(resolve));
+  return port;
+};
+
+test('a --server that does not answer refuses before any tab opens', async () => {
+  const url = `http://127.0.0.1:${await closedPort()}`;
+  const r = await tab([...full(), '--server', url]);
+  assert.equal(r.code, 1, r.err);
+  assert.match(r.err, new RegExp(`shared server at ${reEsc(url)} is not answering; nothing launched`));
+  assert.equal(await exists('launch-args'), false, 'kitty @ launch was never called');
+  assert.equal(await exists('launched'), false);
+});
+
+test('a --server that answers 401 is alive, and the launch goes on', async () => {
+  const stub = await startStubServer({});
+  try {
+    await beacon(WID);
+    addSession('ses_new', MODEL);
+    const r = await tab([...full(), '--server', stub.url]);
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.out, /^SESSION=ses_new$/m);
+    assert.equal(await exists('launch-args'), true);
+    assert.ok(stub.state.requests.some((q) => q.path === '/api/debug/location'), 'the probe asked the location route');
+    assert.ok(stub.state.authFailures >= 1, 'and the answer was a 401');
+  } finally {
+    await stub.close();
+  }
+});
+
+// The connection is accepted and then nothing comes back: only the probe's own
+// bound decides. 2 s is the real bound; the test does not shrink it.
+test('a --server that never answers within the probe bound is not alive', async () => {
+  const sockets = new Set();
+  const srv = net.createServer((s) => {
+    sockets.add(s);
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    const started = Date.now();
+    const r = await tab([...full(), '--server', url]);
+    assert.equal(r.code, 1, r.err);
+    assert.match(r.err, new RegExp(`shared server at ${reEsc(url)} is not answering; nothing launched`));
+    assert.equal(await exists('launch-args'), false);
+    assert.ok(Date.now() - started >= 1900, 'the 2 s bound, not a provider probe, decided it');
+  } finally {
+    for (const s of sockets) s.destroy();
+    await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+// The post-launch failure used to tell the caller to run the launcher by hand,
+// which cannot work (`requires a TTY stdout`). It names the client's log and the
+// server instead, and keeps exit 3 and the window id.
+test('a window that exits before the proof names the client log and the server, not a by-hand line', async () => {
+  const deadPid = spawnSync(process.execPath, ['-e', '']).pid;
+  await fs.writeFile(path.join(stateDir, 'window-pid'), `${deadPid}\n`);
+  const log = path.join(stateDir, 'opencode', 'log', 'opencode.log');
+  const env = { XDG_DATA_HOME: stateDir };
+  const r = await tab([...full(), '--server', SERVER], env);
+  assert.equal(r.code, 3, r.err);
+  assert.match(r.out, new RegExp(`^WINDOW_ID=${WID}$`, 'm'), 'the window id is still printed');
+  assert.match(r.err, new RegExp(`window ${WID} exited before it was proven started`));
+  assert.ok(r.err.includes(`the client's log is ${log}`), r.err);
+  assert.ok(r.err.includes(`the server it attached to was ${SERVER}`), r.err);
+  assert.doesNotMatch(r.err, /by hand/);
+
+  const r2 = await tab(full(), env);
+  assert.equal(r2.code, 3, r2.err);
+  assert.ok(r2.err.includes(`the client's log is ${log}`), r2.err);
+  assert.doesNotMatch(r2.err, /server it attached to/);
 });
 
 // ---- the session's name in the phone's list, which --title never set ----

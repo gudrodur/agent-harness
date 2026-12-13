@@ -17,6 +17,10 @@
 #                  of a private one (`--standalone`, the default), so a client
 #                  attached to the shared background service, such as the phone
 #                  app, can see the session. The URL has no default here: say it.
+#                  The server is probed once, bounded at 2 s, before the tab
+#                  opens: a server that does not answer is refused with exit 1
+#                  and nothing launched. Any HTTP answer means alive, 401
+#                  included.
 #   --no-probe     skip the pre-launch probe: one headless `opencode run` on
 #                  --model that must answer, so a provider that returns 402 or
 #                  hangs is refused before a tab opens (OPENCODE_TAB_PROBE_TIMEOUT
@@ -107,7 +111,10 @@ note() { printf '%s\n' "opencode-tab: $*" >&2; }
 # STATE, kitty_up, config_root, claim_cli, win_pid, tab_ledger_list/close.
 . "$HERE/../lib/tab-ledger.sh"
 LAUNCH="${OPENCODE_TAB_LAUNCH:-$(config_root)/scripts/opencode-launch.sh}"
-DB="${OPENCODE_TAB_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db}"
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+DB="${OPENCODE_TAB_DB:-$DATA_HOME/opencode/opencode.db}"
+# The client's own log, where a launch that died on the way to a server says why.
+LOG="$DATA_HOME/opencode/log/opencode.log"
 PRESENCE_LIB="$HERE/../lib/presence.mjs"
 CLIENT_SESSION_LIB="$HERE/../lib/opencode-client-session.mjs"
 SERVER_LIB="$HERE/../lib/opencode-server.mjs"
@@ -244,6 +251,31 @@ fi
 MSG="Read $BRIEF and carry it out in full. Run the commands rather than reasoning about them. Use absolute paths and 'git -C <dir> ...'."
 [ -n "$OUT" ] && MSG="$MSG Write your findings to $OUT"
 
+# The shared server has to be up before a client is pointed at it. On
+# 2026-12-12T03:21:03Z a launch attached a tab to a server that had stopped
+# answering, opencode's client exited on "Could not reach server ...", and the
+# window closed under the launcher: the tab and a seat launch were wasted. One
+# request to the server's own location route, bounded at 2 s, decides it here.
+# ANY HTTP status is alive, 401 included: a server that demands auth is up. Only
+# a connection that never answered (refused, no DNS, no TLS, timeout) is dead.
+#
+# fetch directly rather than lib/opencode-server.mjs' requestJson: that client
+# throws away a non-2xx answer (401 is its "unauthorized" failure), which would
+# read a live server as dead. It also needs the service registry's password,
+# while the probe has the URL the caller gave. Exit status is the answer: 0
+# answered, 1 did not.
+probe_server() { # $1 server URL
+  node --input-type=module -e '
+    try {
+      const r = await fetch(process.argv[1], { signal: AbortSignal.timeout(2000) });
+      await r.body?.cancel();
+      process.exit(0);
+    } catch {
+      process.exit(1);
+    }
+  ' "${1%/}/api/debug/location"
+}
+
 # The probe: one headless run on the asked model, before any tab opens. A
 # provider with no credit answers 402 on the first turn and the tab would die
 # there. The prompt is a positional argument and stdin is closed, as # headless guard requires. It runs in a throwaway directory (its session row
@@ -303,6 +335,9 @@ probe_model() {
     die "probe of $MODEL failed: opencode exited 0 but reported: $(printf '%s\n' "$out" | grep -v '^[[:space:]]*$' | tail -1); nothing launched. Use --no-probe to skip the probe."
   fi
 }
+# Before the model probe, so a dead server costs neither tokens nor a tab. A
+# --standalone launch has no shared server and is not probed.
+[ -z "$SERVER" ] || probe_server "$SERVER" || die "shared server at $SERVER is not answering; nothing launched"
 [ "$PROBE" = 1 ] && probe_model
 
 if [ -n "$SERVER" ]; then ATTACH=(--server "$SERVER"); else ATTACH=(--standalone); fi
@@ -428,7 +463,13 @@ for _ in $(seq 1 45); do
   if ! kill -0 "$WPID" 2>/dev/null; then
     printf 'WINDOW_ID=%s\n' "$WID"
     sed -i "/^$WID /d" "$STATE" 2>/dev/null || true
-    die "window $WID exited before it was proven started — run $LAUNCH mini ${ATTACH[*]} --model $MODEL by hand to see why" 3
+    # The by-hand line this used to print cannot be followed: `mini` with no TTY
+    # stdout refuses the run. The client's own log says why the client exited,
+    # and the server names what it was trying to reach.
+    if [ -n "$SERVER" ]; then
+      die "window $WID exited before it was proven started; the client's log is $LOG and the server it attached to was $SERVER" 3
+    fi
+    die "window $WID exited before it was proven started; the client's log is $LOG" 3
   fi
   beacons=$(presence_json 2>/dev/null || true)
   if [ "$beacon" = 0 ] && printf '%s' "$beacons" | jq -e --argjson w "$WID" '.beacons[] | select(.windowId == $w)' >/dev/null 2>&1; then
