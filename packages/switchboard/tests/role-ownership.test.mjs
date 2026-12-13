@@ -263,20 +263,85 @@ test('--claim-role refuses a live holder: exit 11, names the window, holder unch
   const r = send(['--claim-role', 'proj-lead'], { CLAUDE_CODE_SESSION_ID: 'claimer-9', KITTY_WINDOW_ID: String(claimerWindow) });
   assert.equal(r.status, 11, r.stderr);
   assert.match(r.stderr, new RegExp(`role proj-lead is held by live window ${holderWindow}`));
-  assert.match(r.stderr, /--take-over/);
+  // The refusal names the id of the holder to replace, since a bare --take-over no
+  // longer displaces a live seat.
+  assert.match(r.stderr, /pass --expect-holder holder-live to replace it deliberately/);
   await withDb((db) => assert.equal(roleHolder(db, 'proj-lead').session_id, 'holder-live'));
   assert.equal(readUnacked(recipientKey({ cwd: '/r/holder', sessionId: 'holder-live' }), {}).length, 0);
 });
 
-test('--take-over takes the role and queues a row to the displaced session', async () => {
+test('--take-over refuses a live holder instead of displacing it, and changes nothing', async () => {
   const claimerWindow = 430;
-  const { roleHolder } = await roles();
-  const r = send(['--claim-role', 'proj-lead', '--take-over'], { CLAUDE_CODE_SESSION_ID: 'claimer-9', KITTY_WINDOW_ID: String(claimerWindow) });
+  const { claimRole, roleHolder } = await roles();
+  beacon('holder-takeover-live', '/r/holder', { windowId: 420 });
+  await withDb((db) => claimRole(db, { role: 'proj-takeover', sessionId: 'holder-takeover-live', cwd: '/r/holder', windowId: 420 }));
+  const r = send(['--claim-role', 'proj-takeover', '--take-over'], { CLAUDE_CODE_SESSION_ID: 'claimer-9', KITTY_WINDOW_ID: String(claimerWindow) });
+  assert.equal(r.status, 11, r.stderr);
+  assert.match(r.stderr, /role proj-takeover is held by live window 420/);
+  assert.match(r.stderr, /a take-over displaces a dead seat, never a live one/);
+  await withDb((db) => assert.equal(roleHolder(db, 'proj-takeover').session_id, 'holder-takeover-live'));
+  await withDb((db) => assert.equal(db.all('SELECT * FROM seat_handovers WHERE role = ?', 'proj-takeover').length, 0, 'no handover row for a refusal'));
+});
+
+test('--expect-holder lets a deliberate replacement displace the live holder it names', async () => {
+  const claimerWindow = 430;
+  const { claimRole, roleHolder } = await roles();
+  beacon('holder-expect-live', '/r/holder', { windowId: 420 });
+  await withDb((db) => claimRole(db, { role: 'proj-expect-live', sessionId: 'holder-expect-live', cwd: '/r/holder', windowId: 420 }));
+  const r = send(['--claim-role', 'proj-expect-live', '--take-over', '--expect-holder', 'holder-expect-live'], {
+    CLAUDE_CODE_SESSION_ID: 'claimer-9',
+    KITTY_WINDOW_ID: String(claimerWindow),
+  });
   assert.equal(r.status, 0, r.stderr);
-  await withDb((db) => assert.equal(roleHolder(db, 'proj-lead').session_id, 'claimer-9'));
-  const rows = readUnacked(recipientKey({ cwd: '/r/holder', sessionId: 'holder-live' }), {});
-  assert.equal(rows.length, 1);
-  assert.match(rows[0].text, new RegExp(`role proj-lead was taken over by window ${claimerWindow} \\(session claimer-9\\)`));
+  await withDb((db) => assert.equal(roleHolder(db, 'proj-expect-live').session_id, 'claimer-9'));
+});
+
+test('--take-over with --expect-holder claims the dead holder it named and records the handover', async () => {
+  const claimerWindow = 430;
+  const { claimRole, roleHolder } = await roles();
+  // A parked holder: its beacon aged out, and the window it named still exists, so the
+  // handover can name the window a later --retire closes.
+  beacon('holder-takeover-dead', '/r/holder', { windowId: 420, pid: 1, now: Date.now() - 30 * 60_000 });
+  await withDb((db) => claimRole(db, { role: 'proj-handover', sessionId: 'holder-takeover-dead', cwd: '/r/holder', windowId: 420 }));
+  const r = send(['--claim-role', 'proj-handover', '--take-over', '--expect-holder', 'holder-takeover-dead'], {
+    CLAUDE_CODE_SESSION_ID: 'claimer-9',
+    KITTY_WINDOW_ID: String(claimerWindow),
+  });
+  assert.equal(r.status, 0, r.stderr);
+  await withDb((db) => assert.equal(roleHolder(db, 'proj-handover').session_id, 'claimer-9'));
+  const rows = await withDb((db) => db.all('SELECT * FROM seat_handovers WHERE role = ?', 'proj-handover'));
+  assert.equal(rows.length, 1, `one handover row: ${JSON.stringify(rows)}`);
+  assert.equal(rows[0].displaced_session, 'holder-takeover-dead');
+  assert.equal(rows[0].displaced_window, 420);
+  assert.equal(rows[0].taker_session, 'claimer-9');
+});
+
+test('--expect-holder refuses when the store names another session now, and writes nothing', async () => {
+  const { claimRole, roleHolder } = await roles();
+  await withDb((db) => claimRole(db, { role: 'proj-raced', sessionId: 'holder-first', cwd: '/r/holder' }));
+  // A second connection moves the row before the sender runs: the caller's authorisation
+  // names holder-first, the row names holder-second.
+  await withDb((db) => claimRole(db, { role: 'proj-raced', sessionId: 'holder-second', cwd: '/r/holder' }));
+  const r = send(['--claim-role', 'proj-raced', '--take-over', '--expect-holder', 'holder-first'], { CLAUDE_CODE_SESSION_ID: 'claimer-9' });
+  assert.equal(r.status, 11, r.stderr);
+  assert.match(r.stderr, /holder-first was expected to hold it, but the store names holder-second now; nothing changed/);
+  await withDb((db) => assert.equal(roleHolder(db, 'proj-raced').session_id, 'holder-second'));
+  await withDb((db) => assert.equal(db.all('SELECT * FROM seat_handovers WHERE role = ?', 'proj-raced').length, 0));
+});
+
+test('--expect-holder refuses when the holder row is gone', async () => {
+  const { roleHolder } = await roles();
+  const r = send(['--claim-role', 'proj-vanished', '--take-over', '--expect-holder', 'holder-vanished'], { CLAUDE_CODE_SESSION_ID: 'claimer-9' });
+  assert.equal(r.status, 11, r.stderr);
+  assert.match(r.stderr, /holder-vanished was expected to hold it, but the store names nobody now/);
+  await withDb((db) => assert.equal(roleHolder(db, 'proj-vanished'), null));
+});
+
+test('--expect-holder needs --claim-role and --take-over', () => {
+  assert.equal(send(['--expect-holder', 'some-session']).status, 1);
+  const noTakeOver = send(['--claim-role', 'proj-expect', '--expect-holder', 'some-session']);
+  assert.equal(noTakeOver.status, 1);
+  assert.match(noTakeOver.stderr, /--expect-holder goes with --take-over/);
 });
 
 test('a dead holder is taken without the flag and without notice', async () => {

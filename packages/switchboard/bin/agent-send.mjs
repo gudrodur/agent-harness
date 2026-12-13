@@ -144,7 +144,7 @@ const usage = () => `Usage:
   agent-send.mjs --read [--as <session-id>]
   agent-send.mjs --cancel --id <row-id> [--to <mailbox-key>]
   agent-send.mjs --status --id <row-id>
-  agent-send.mjs --claim-role <name> [--take-over] [--as <session-id>]
+  agent-send.mjs --claim-role <name> [--take-over [--expect-holder <session-id>]] [--as <session-id>]
   agent-send.mjs --release-role <name> [--as <session-id>]
   agent-send.mjs --who [--json]
 
@@ -223,15 +223,27 @@ const usage = () => `Usage:
                 [a-z0-9][a-z0-9-]{0,63}, by convention <repo>-<purpose> with
                 purpose naming the job (lead, ship, history-scrub); a seat may
                 hold several roles. A role whose holder is live is NOT taken:
-                exit 11 names the holder's window (close it, or --take-over).
-                A dead or absent holder is taken without the flag. A session
-                that sent its LOKA-DONE marker has finished: its roles were
-                released then and it cannot claim one again (exit 11), unless
-                it is resumed: a live process of the same session that started
-                after the marker (found by its own hook or argv, not by a
-                later tick) reopens it, and --take-over still applies.
-  --take-over   with --claim-role: take the role from a live holder and queue
-                a mailbox row to the displaced session saying so
+                exit 11 names the holder's window (close it, or --take-over
+                once that session is gone). A dead or absent holder is taken
+                without the flag. A session that sent its LOKA-DONE marker has
+                finished: its roles were released then and it cannot claim one
+                again (exit 11), unless it is resumed: a live process of the
+                same session that started after the marker (found by its own
+                hook or argv, not by a later tick) reopens it, and --take-over
+                still applies.
+  --take-over   with --claim-role: take the role from a holder whose session is
+                gone, and write the handover row that lets the taker retire the
+                window it displaced. A live holder is refused (exit 11): a bare
+                take-over displaces a dead seat, never a running one
+  --expect-holder <session-id>
+                with --claim-role --take-over: displace only if the store still
+                names this session as the holder. Checked inside the claim's
+                write transaction, so a row that changed between the caller's
+                read and the write is refused (exit 11, nothing changed); the
+                handover row written names this session. It is also the only
+                way to displace a live holder, so an operator's deliberate
+                replacement (claude-tab.sh --reseat) passes the holder it saw.
+                Required with --take-over by a caller that read the holder itself
   --release-role  give up a role this session holds, e.g. a placeholder
                 claimed before the real one; mail to it then waits for the
                 next holder. Not held: exit 0. Held by another session: exit 12
@@ -288,8 +300,10 @@ const usage = () => `Usage:
         name>, message}) and, if a row is queued (exit 3), to withdraw it
         with --cancel --id <id>
     2   --no-wait refused: it cannot take --deadline, --now, --stop or --idle-when
-    11  --claim-role refused: the role's holder is live (nothing changed), or the
-        session sent its LOKA-DONE marker and has finished (no resume proven)
+    11  --claim-role refused: the role's holder is live (nothing changed), the
+        holder row is not the one a --take-over was authorised for (nothing
+        changed), or the session sent its LOKA-DONE marker and has finished
+        (no resume proven)
     12  --release-role refused: another session holds the role (nothing changed)
     13  --cancel found the row already delivered or already withdrawn (nothing written);
         --status: the row was withdrawn
@@ -617,6 +631,7 @@ const main = (argv) => {
   let rowId = null;
   let claimRoleName = null;
   let takeOver = false;
+  let expectHolder = null;
   let releaseRoleName = null;
   let who = false;
   let json = false;
@@ -660,6 +675,7 @@ const main = (argv) => {
     else if (a === '--id') rowId = need('--id');
     else if (a === '--claim-role') claimRoleName = need('--claim-role');
     else if (a === '--take-over') takeOver = true;
+    else if (a === '--expect-holder') expectHolder = need('--expect-holder');
     else if (a === '--release-role') releaseRoleName = need('--release-role');
     else if (a === '--who') who = true;
     else if (a === '--json') json = true;
@@ -697,6 +713,8 @@ const main = (argv) => {
   }
   if (json && !who) die('--json goes with --who');
   if (takeOver && claimRoleName == null) die('--take-over goes with --claim-role');
+  if (expectHolder != null && claimRoleName == null) die('--expect-holder goes with --claim-role');
+  if (expectHolder != null && !takeOver) die('--expect-holder goes with --take-over: it names the holder a take-over may displace');
   if (who) {
     if (to != null || text != null || file != null || mode != null || cancel || claimRoleName != null || releaseRoleName != null) die('--who takes only --json');
     const seats = listSeats();
@@ -736,31 +754,47 @@ const main = (argv) => {
       // Everything that reads presence or kitty is gathered before the write lock is
       // taken (those reads open the store themselves and would wait on it).
       const live = liveRoleHolder(db, claimRoleName, { sessionId });
-      if (live && !takeOver) return { refused: live };
+      // A live holder is never displaced by a bare take-over: that flag is for a seat
+      // whose session is gone. Only --expect-holder authorises displacing one, and that
+      // authorisation is checked against the row the write transaction reads (below).
+      if (live && expectHolder == null) return { refused: live };
       const seen = db.get('SELECT session_id FROM seat_roles WHERE role = ?', claimRoleName);
+      const seenId = seen?.session_id ?? null;
+      // The seat a take-over is authorised to displace: the caller's expectation when it
+      // gave one, else the holder row read above.
+      const displacedId = takeOver ? expectHolder ?? seenId : null;
       // A takeover leaves the evidence that lets the taker close the window it
-      // displaced (claude-tab.sh --retire): the live holder, or a parked one
-      // whose beacon aged out but whose window may still be open.
-      const seat = takeOver && seen && seen.session_id !== sessionId ? displacedSeat(seen.session_id, live?.beacon ?? null) : null;
+      // displaced (claude-tab.sh --retire): the live holder when --expect-holder named
+      // it, else a parked holder whose beacon aged out but whose window may still be
+      // open. A bare take-over never reaches a live holder.
+      const seat = displacedId != null && displacedId !== sessionId ? displacedSeat(displacedId, live?.beacon ?? null) : null;
       // The claim and the handover row it leaves are one write: a store that fails the
       // second takes the claim back with it, so a retry starts from the same state.
       return db.transaction(() => {
         const before = db.get('SELECT session_id FROM seat_roles WHERE role = ?', claimRoleName);
+        const beforeId = before?.session_id ?? null;
+        // The invariant that closes the read-to-claim window: the holder this claim is
+        // authorised to displace is compared with the row the transaction itself reads,
+        // never with a read taken before the lock. A row that names anyone else (live or
+        // dead), or no row at all, refuses the whole claim: nothing is written.
+        if (expectHolder != null && beforeId !== expectHolder) return { refusedHold: { expected: expectHolder, actual: beforeId } };
+        // Without an expectation the authorisation names the holder the caller saw; that
+        // holder is gone from the row, so the authorisation does not cover its successor.
+        if (expectHolder == null && takeOver && beforeId !== seenId) return { refusedMoved: { seen: seenId, actual: beforeId } };
         const held = claimRole(db, { role: claimRoleName, sessionId, cwd: process.cwd(), windowId: wid });
-        if (takeOver && before && before.session_id !== sessionId) {
-          // The evidence names the holder seen above; another session may hold the role by now.
-          const proven = seat != null && before.session_id === seen?.session_id;
+        if (takeOver && beforeId != null && beforeId !== sessionId && seat != null) {
           // A stale beacon can carry the taker's own window and pid (a shared
           // cwd where the new process's first tick still resolved the previous
           // session, or a window map that outlived it). Such a row would name the
           // live taker and let it "retire" its own window; the displaced window
           // must be one this seat does not hold.
-          const ownWindow = proven && wid != null && seat.windowId === Number(wid);
-          if (ownWindow) process.stderr.write(`agent-send: no handover recorded: the beacon of ${before.session_id} names this seat's window ${wid}, not the displaced one\n`);
-          else if (!proven) process.stderr.write(`agent-send: no handover recorded: the window of ${before.session_id} is not proven to still hold it, so it will not be retired\n`);
-          else recordHandover(db, { role: claimRoleName, displacedSession: before.session_id, displacedWindow: seat.windowId, displacedPid: seat.pid, takerSession: sessionId });
+          const ownWindow = wid != null && seat.windowId === Number(wid);
+          if (ownWindow) process.stderr.write(`agent-send: no handover recorded: the beacon of ${beforeId} names this seat's window ${wid}, not the displaced one\n`);
+          else recordHandover(db, { role: claimRoleName, displacedSession: beforeId, displacedWindow: seat.windowId, displacedPid: seat.pid, takerSession: sessionId });
+        } else if (takeOver && beforeId != null && beforeId !== sessionId && seat == null) {
+          process.stderr.write(`agent-send: no handover recorded: no window of ${beforeId} is known to hold it, so none will be retired\n`);
         }
-        return { prev: before?.session_id ?? null, displaced: live, reopened: held.reopened ?? null };
+        return { prev: beforeId, reopened: held.reopened ?? null };
       });
     });
     let outcome;
@@ -780,21 +814,19 @@ const main = (argv) => {
     if (outcome.refused) {
       const h = outcome.refused;
       const hw = h.window_id ?? h.beacon?.windowId ?? null;
-      die(`role ${claimRoleName} is held by live window ${hw ?? '(unknown)'} (session ${h.session_id}); it was not taken. Close that window, or pass --take-over to take the role and notify it`, 11);
+      die(`role ${claimRoleName} is held by live window ${hw ?? '(unknown)'} (session ${h.session_id}); it was not taken: a take-over displaces a dead seat, never a live one. Close that window, or pass --expect-holder ${h.session_id} to replace it deliberately`, 11);
     }
-    const { prev, displaced, reopened } = outcome;
-    if (displaced) {
-      const b = displaced.beacon;
-      appendMessage({
-        to: recipientKey({ cwd: b.cwd, sessionId: b.sessionId }),
-        from: recipientKey({ cwd: process.cwd(), sessionId }),
-        priority: 'now',
-        roleEvent: true,
-        text: `role ${claimRoleName} was taken over by window ${wid ?? '(unknown)'} (session ${sessionId}); mail addressed to role:${claimRoleName} no longer reaches you`,
-      });
+    if (outcome.refusedHold) {
+      const { expected, actual } = outcome.refusedHold;
+      die(`role ${claimRoleName} was not taken over: ${expected} was expected to hold it, but the store names ${actual ?? 'nobody'} now; nothing changed`, 11);
     }
+    if (outcome.refusedMoved) {
+      const { seen: was, actual } = outcome.refusedMoved;
+      die(`role ${claimRoleName} was not taken over: the take-over was authorised for ${was ?? 'nobody'}, and the store names ${actual ?? 'nobody'} now; nothing changed`, 11);
+    }
+    const { prev, reopened } = outcome;
     if (reopened) process.stderr.write(`agent-send: ${describeReopen(sessionId, reopened)}\n`);
-    process.stderr.write(`agent-send: ${sessionId} now holds role ${claimRoleName} in ${defaultStorePath()}${prev && prev !== sessionId ? ` (took over from ${prev}${displaced ? ', who was notified' : ''})` : ''}\n`);
+    process.stderr.write(`agent-send: ${sessionId} now holds role ${claimRoleName} in ${defaultStorePath()}${prev && prev !== sessionId ? ` (took over from ${prev})` : ''}\n`);
     warnNoLiveSeats();
     process.exit(0);
   }

@@ -323,7 +323,10 @@ if [ -n "$RESEAT" ]; then
   # the window from its own environment, not this one's.
   PIN=""
   [ -n "${AGENT_SWITCHBOARD_DB:-}" ] && PIN="AGENT_SWITCHBOARD_DB=$(printf '%q' "$AGENT_SWITCHBOARD_DB") "
-  MSG="This tab replaces the seat in window $RESEAT (claude-tab.sh --reseat${RC_NAME:+, Remote Control \"$RC_NAME\"}). Before anything else run these two commands in order and read their output: 1) ${PIN}node $HERE/agent-send.mjs --claim-role $ROLE --take-over   2) ${PIN}$HERE/claude-tab.sh --retire $RESEAT   The second closes the old window and refuses, with an exit code and a reason, when closing it is not safe: report that reason and do not close the window another way. Then read $RESEAT_RULES, the operator's rules for handing one seat to a fresh tab, and follow them."
+  # The take-over names the holder this launcher just read: a live old seat is only
+  # displaced by an expectation, and the sender refuses if the row moved meanwhile.
+  RESEAT_TAKER=$(printf '%s' "$HOLDER" | jq -r .session)
+  MSG="This tab replaces the seat in window $RESEAT (claude-tab.sh --reseat${RC_NAME:+, Remote Control \"$RC_NAME\"}). Before anything else run these two commands in order and read their output: 1) ${PIN}node $HERE/agent-send.mjs --claim-role $ROLE --take-over --expect-holder $RESEAT_TAKER   2) ${PIN}$HERE/claude-tab.sh --retire $RESEAT   The second closes the old window and refuses, with an exit code and a reason, when closing it is not safe: report that reason and do not close the window another way. Then read $RESEAT_RULES, the operator's rules for handing one seat to a fresh tab, and follow them."
   if [ -n "$BRIEF" ]; then MSG="$MSG Then read $BRIEF and carry it out in full."
   else MSG="$MSG Then reply with one line saying you are ready, then wait for instructions."; fi
 elif [ -n "$BRIEF" ]; then
