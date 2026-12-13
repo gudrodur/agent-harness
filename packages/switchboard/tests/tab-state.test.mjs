@@ -453,6 +453,92 @@ test('--watch reports an opencode tab\'s transitions from opencode.db', async ()
   assert.match(lines[1], /lines=20/);
 });
 
+// ---- a writer holds opencode.db ----------------------------------------------
+// A busy opencode holds a write transaction while a reader opens the same file.
+// The fixture store is in rollback-journal mode (the default), where BEGIN
+// EXCLUSIVE blocks a reader outright; BEGIN IMMEDIATE would hold only RESERVED
+// and let it read, so it cannot stand in for a caught lock.
+const LOCK_HOLDER = `
+const { DatabaseSync } = require('node:sqlite');
+const [file, holdMs] = process.argv.slice(1);
+const db = new DatabaseSync(file);
+db.exec('BEGIN EXCLUSIVE');
+process.stdout.write('locked\\n');
+setTimeout(() => { try { db.exec('COMMIT'); } catch { /* already gone */ } db.close(); }, Number(holdMs));
+`;
+
+// A second connection that holds the store's write lock for holdMs.
+// `locked` resolves once the lock is held, `exited` when the child is done.
+const holdWriteLock = (file, holdMs) => {
+  const child = spawn(process.execPath, ['-e', LOCK_HOLDER, file, String(holdMs)], { stdio: ['ignore', 'pipe', 'inherit'] });
+  const exited = new Promise((r) => child.on('close', r));
+  const locked = new Promise((resolve, reject) => {
+    child.stdout.once('data', resolve);
+    child.once('error', reject);
+    child.once('exit', (code) => reject(new Error(`the lock holder exited ${code} without taking the lock`)));
+  });
+  return { locked, exited };
+};
+
+test('a read that meets a held write lock waits for it, instead of answering unknown', async () => {
+  await clearLinks();
+  await setClient(clientOf(OC_SID));
+  const t = nowMs();
+  const { dir, file } = await writeOpenCodeDb([ocUser('carry it out', 4, t - 9000), ocIdle(12, t - 1000)]);
+  const { locked, exited } = holdWriteLock(file, 2000);
+  try {
+    await locked;
+    // Asked while the writer holds the lock: the read must wait for the commit
+    // (well inside the busy timeout) and report the tab it can see. Without a
+    // busy timeout it threw "database is locked" at once and answered unknown.
+    const r = await runScript([WID], { OPENCODE_TAB_DB: file, AGENT_SWITCHBOARD_BUSY_TIMEOUT_MS: '10000' });
+    assert.equal(r.code, 0, `${r.out}${r.err}`);
+    assert.match(r.out, /state=idle/);
+    assert.match(r.out, new RegExp(`session=opencode:${OC_SID}`));
+  } finally {
+    await exited;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('--watch keeps the last state it could read while the store is locked, never unknown', async () => {
+  // The watch child reads this file every second. A read that gives up on a
+  // writer's lock is "cannot tell", not a transition: printing it told a
+  // supervisor the tab had changed state when nothing had.
+  await clearLinks();
+  await setClient(clientOf(OC_SID));
+  const t = nowMs();
+  const { dir, file } = await writeOpenCodeDb([ocUser('carry it out', 4, t - 9000), ocIdle(12, t - 1000)]);
+  const child = spawn(SCRIPT, [WID, '--watch', '--interval=1'], {
+    env: isolatedEnv({
+      PATH: `${binDir}:${process.env.PATH}`,
+      OPENCODE_TAB_DB: file,
+      // Shorter than the lock is held below, so several ticks meet a lock the
+      // read cannot wait out.
+      AGENT_SWITCHBOARD_BUSY_TIMEOUT_MS: '200',
+    }),
+  });
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  let lock = null;
+  try {
+    await new Promise((r) => setTimeout(r, 1500));
+    assert.match(out, /state=idle/, out); // the first read, before the writer
+    lock = holdWriteLock(file, 4000);
+    await lock.locked;
+    await lock.exited;
+    await new Promise((r) => setTimeout(r, 1500));
+    assert.equal(child.exitCode, null, `the watch ended: ${out}`);
+  } finally {
+    child.kill();
+    await new Promise((r) => child.on('close', r));
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+  const states = out.trim().split('\n').map((l) => /state=([a-z]+)/.exec(l)?.[1]);
+  assert.deepEqual(states, ['idle'], out);
+  assert.doesNotMatch(out, /state=unknown/);
+});
+
 test('an opencode session for another directory is not this window\'s state', async () => {
   // The store holds every session on the machine: directory and the window's
   // own time_created are what make a row this window's, never recency alone.
