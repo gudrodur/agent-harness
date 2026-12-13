@@ -2557,7 +2557,9 @@ const handoverFixture = async (name) => {
     if (prev === undefined) delete process.env.AGENT_SWITCHBOARD_DB; else process.env.AGENT_SWITCHBOARD_DB = prev;
   }
 };
-const seatHolder = async (fx, { minutesAgo = 0, windowId = 991002, pid = undefined, mailbox = true } = {}) => {
+// A take-over displaces a dead seat only, so the fixture's holder is parked by
+// default: its beacon is past the presence TTL. `minutesAgo: 0` is a live holder.
+const seatHolder = async (fx, { minutesAgo = 30, windowId = 991002, pid = undefined, mailbox = true } = {}) => {
   const prev = process.env.AGENT_SWITCHBOARD_DB;
   process.env.AGENT_SWITCHBOARD_DB = fx.db;
   try {
@@ -2571,7 +2573,7 @@ const handovers = (db) => withHandoverStore(db, (s) => s.all('SELECT * FROM seat
 const takeOverAs = (db, args, session = 'new-seat') =>
   runSend(['--claim-role', 'lead', ...args], handoverEnv(db, { CLAUDE_CODE_SESSION_ID: session, KITTY_WINDOW_ID: '991001' }));
 
-test('--take-over of a live holder records a handover row naming window and pid', async () => {
+test('--take-over of a parked holder records a handover row naming window and pid', async () => {
   sessionRecord('old-seat');
   const fx = await handoverFixture('live');
   await seatHolder(fx);
@@ -2618,12 +2620,15 @@ test('--take-over of a parked (idle) holder records a handover row too', async (
 
 test('a claim that takes nothing records no handover: refused, free role, re-claim, plain claim of a dead holder', async () => {
   const fx = await handoverFixture('none');
-  await seatHolder(fx);
+  // A live holder first: the plain claim is refused.
+  await seatHolder(fx, { minutesAgo: 0 });
   const refused = await takeOverAs(fx.db, []);
   assert.equal(refused.code, 11);
   assert.equal((await handovers(fx.db)).length, 0, 'a refused claim displaces nobody');
   const free = await runSend(['--claim-role', 'other-role', '--take-over'], handoverEnv(fx.db, { CLAUDE_CODE_SESSION_ID: 'new-seat' }));
   assert.equal(free.code, 0, free.stderr);
+  // The holder is parked now, so the take-over is the one that displaces it.
+  await seatHolder(fx);
   await takeOverAs(fx.db, ['--take-over']);
   const again = await takeOverAs(fx.db, ['--take-over']);
   assert.equal(again.code, 0, again.stderr);

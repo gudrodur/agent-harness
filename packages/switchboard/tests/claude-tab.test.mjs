@@ -762,7 +762,7 @@ const seatActs = async ({ claim = true, retireIt = true } = {}) => {
   const lines = [
     '#!/usr/bin/env bash',
     `export CLAUDE_CODE_SESSION_ID=${NEW_SESSION} KITTY_WINDOW_ID=${WID}`,
-    claim ? `node ${JSON.stringify(SEND)} --claim-role lead --take-over >/dev/null 2>&1` : ':',
+    claim ? `node ${JSON.stringify(SEND)} --claim-role lead --take-over --expect-holder ${OLD_SESSION} >/dev/null 2>&1` : ':',
     retireIt ? `bash ${JSON.stringify(SCRIPT)} --retire ${OTHER_WID} >/dev/null 2>&1` : ':',
   ];
   await fs.writeFile(path.join(stateDir, 'on-launch'), lines.join('\n') + '\n', { mode: 0o755 });
@@ -793,7 +793,7 @@ test('--reseat end to end: the prompt claims then retires, the launcher verifies
   const r = await tab(reseatArgs());
   assert.equal(r.code, 0, r.err);
   const args = await fs.readFile(path.join(stateDir, 'launch-args'), 'utf8');
-  assert.match(args, /--claim-role lead --take-over/);
+  assert.match(args, new RegExp(`--claim-role lead --take-over --expect-holder ${OLD_SESSION}`));
   assert.match(args, new RegExp(`--retire ${OTHER_WID}`));
   assert.ok(
     args.includes(path.join(stateDir, 'skills', 'fleet', 'references', 'reseat-one-seat.md')),
