@@ -1312,8 +1312,12 @@ var clip200 = (s) => (s ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
 var lastPipelineStages = (run) => {
   const segs = splitSegmentsDetailed(run).filter((s) => s.text.trim() !== "");
   let start = segs.length - 1;
-  while (start > 0 && segs[start].sep === "|")
+  while (start > 0) {
+    const stage = segs[start];
+    if (stage === undefined || stage.sep !== "|")
+      break;
     start--;
+  }
   return segs.slice(start).map((s) => s.text.trim());
 };
 var SIGPIPE_STATUS = 141;
