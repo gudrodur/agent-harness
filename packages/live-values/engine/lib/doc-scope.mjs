@@ -199,7 +199,9 @@ const harmlessTarget = (amp, target) => {
 const writesFileByScanner = (segment) => {
   const words = shellWordsDetailed(segment);
   for (let w = 0; w < words.length; w++) {
-    const { word, operatorAt } = words[w];
+    const item = words[w];
+    if (item === undefined) continue;
+    const { word, operatorAt } = item;
     for (const at of operatorAt) {
       if (word[at] !== ">") continue;
       let rest = word.slice(at + 1).replace(/^>/, "");
@@ -372,7 +374,11 @@ export const clip200 = (s) => (s ?? "").replace(/\s+/g, " ").trim().slice(0, 200
 const lastPipelineStages = (run) => {
   const segs = splitSegmentsDetailed(run).filter((s) => s.text.trim() !== "");
   let start = segs.length - 1;
-  while (start > 0 && segs[start].sep === "|") start--;
+  while (start > 0) {
+    const stage = segs[start];
+    if (stage === undefined || stage.sep !== "|") break;
+    start--;
+  }
   return segs.slice(start).map((s) => s.text.trim());
 };
 
