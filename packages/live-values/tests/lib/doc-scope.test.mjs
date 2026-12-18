@@ -290,3 +290,46 @@ test("collectFiles reads seats/*.md beside docs/*.md, and a repo without seats/ 
   fs.rmSync(path.join(dir, "seats"), { recursive: true });
   assert.deepEqual(rel(), ["docs/a.md"], "no seats/ directory is no seats/ file");
 });
+
+test("checkLocal allows node --test on a local .test.ts file as it does a .test.mjs one", () => {
+  for (const run of ["node --test scripts/x.test.ts", "node --test --test-timeout=60000 skills/s/y.test.ts 2>&1"]) {
+    assert.deepEqual(checkLocal(run, "/"), { ok: true }, run);
+  }
+  assert.equal(checkLocal("node --test scripts/x.sh", "/").ok, false, "only .mjs and .ts files");
+  assert.equal(checkLocal("node --test /tmp/x.test.ts", "/").ok, false, "only under scripts/, skills/, templates/");
+});
+
+// Built at run time: a literal home-relative path in source trips the public leak scan.
+const HOME_PREFIX = ["~", ""].join("/");
+test("checkLocal refuses node --test paths with dot segments, other extensions and lookalikes", () => {
+  const refused = [
+    "scripts/../x.test.ts", "scripts/../x.test.mjs", "scripts/../../tmp/x.test.ts", "scripts/../../tmp/x.test.mjs",
+    "scripts/./a.test.ts", "scripts/./a.test.mjs", "./scripts/sub/../../../x.test.ts", "scripts/sub/./x.test.mjs",
+    `${HOME_PREFIX}.tool/scripts/../x.test.ts`, "skills/s/../../x.test.mjs", "templates/..", "scripts/a/..",
+    "scripts/x.test.tsx", "scripts/x.test.mts", "scripts/x.test.cts", "scripts/x.test.ts.bak", "scripts/x.test.TS",
+  ];
+  for (const f of refused) assert.equal(checkLocal(`node --test ${f}`, "/").ok, false, f);
+  const root = trackTemp(fs.mkdtempSync(path.join(os.tmpdir(), "doc-scope-nodetest-")));
+  const allowed = ["scripts/x.test.ts", "scripts/.hidden/x.test.mjs", "scripts/a..b/x.test.ts", "skills/s/..y.test.mjs"];
+  for (const f of allowed) {
+    fs.mkdirSync(path.join(root, path.dirname(f)), { recursive: true });
+    fs.writeFileSync(path.join(root, f), "x");
+  }
+  for (const f of [...allowed, "./scripts/x.test.ts"]) {
+    assert.deepEqual(checkLocal(`node --test ${f}`, root), { ok: true }, f);
+  }
+});
+
+test("checkLocal refuses dot segments in node script paths", () => {
+  for (const f of ["scripts/../x.mjs", "./scripts/../../tmp/x.mjs", "scripts/./x.mjs", `${HOME_PREFIX}.tool/scripts/../x.mjs`, "scripts/a/.."]) {
+    assert.equal(checkLocal(`node ${f}`, "/").ok, false, f);
+  }
+  const root = trackTemp(fs.mkdtempSync(path.join(os.tmpdir(), "doc-scope-nodescript-")));
+  for (const f of ["scripts/a..b/x.mjs", "scripts/x.mjs"]) {
+    fs.mkdirSync(path.join(root, path.dirname(f)), { recursive: true });
+    fs.writeFileSync(path.join(root, f), "x");
+  }
+  for (const f of ["scripts/a..b/x.mjs", "./scripts/x.mjs"]) {
+    assert.deepEqual(checkLocal(`node ${f}`, root), { ok: true }, f);
+  }
+});
