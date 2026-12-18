@@ -178,7 +178,9 @@ const onPath = (word) => {
 const GIT_READ = new Set(["log", "show", "diff", "rev-parse", "ls-files", "grep", "cat-file", "status", "rev-list", "for-each-ref"]);
 const NODE_SCRIPT_RE = /^(?:~\/\.[\w-]+\/|\.\/)?scripts\/[\w./-]+\.mjs$/;
 const NODE_TEST_FLAG_RE = /^--test-(?:reporter|name-pattern|timeout|concurrency|shard|force-exit)(?:=.*)?$/;
-const NODE_TEST_FILE_RE = /^(?:~\/\.[\w-]+\/|\.\/)?(?:scripts|skills|templates)\/[\w./-]+\.(?:mjs|ts)$/;
+// The lookahead refuses a `.` or `..` path segment anywhere after the optional prefix, so the
+// scope roots cannot be escaped (`scripts/../../tmp/x.test.ts`) for either extension.
+const NODE_TEST_FILE_RE = /^(?:~\/\.[\w-]+\/|\.\/)?(?!(?:.*\/)?\.\.?(?:\/|$))(?:scripts|skills|templates)\/[\w./-]+\.(?:mjs|ts)$/;
 const REDIRECT_WORD_RE = /^(?:\d*>&?\d*|>>?|<)$/;
 
 // Output redirected anywhere but /dev/null (or a descriptor, `2>&1`) writes a file.
