@@ -6,6 +6,8 @@
 # Usage:
 #   opencode-tab.sh --title "opencode: <what this is>" --brief /abs/brief.md \
 #                   --model PROVIDER/NAME[#VARIANT] [--out /abs/out.md] [--cwd /abs/repo]
+#                   (no --model: OPENCODE_DEFAULT_MODEL supplies the fleet default model,
+#                    read by the caller from its tunable — this launcher holds no literal)
 #                   [--seat-name "<name>"] [--slot-override "<reason>"]
 #                   [--server URL] [--no-probe]
 #   opencode-tab.sh --list | --close <window-id>     (lib/tab-ledger.sh, shared with claude-tab.sh;
@@ -197,7 +199,11 @@ done
 # shows. --seat-name names the session: explicit, else --title without its
 # `opencode: ` prefix, so today's callers are named for free.
 [ -n "$SEAT_NAME" ] || SEAT_NAME="${TITLE#opencode: }"
-[ -n "$MODEL" ] || die "--model is required: a tab on the account default is the run nobody chose"
+# The fleet default model is data, not a literal here: a caller that names no --model may
+# supply OPENCODE_DEFAULT_MODEL (the caller's delegator reads it from its
+# `fleet_default_model` tunable). Still nothing is launched on the account default.
+[ -n "$MODEL" ] || MODEL="${OPENCODE_DEFAULT_MODEL:-}"
+[ -n "$MODEL" ] || die "--model is required: a tab on the account default is the run nobody chose (pass --model, or set OPENCODE_DEFAULT_MODEL to the fleet default)"
 case "$MODEL" in */*) ;; *) die "--model takes PROVIDER/NAME, got: $MODEL" ;; esac
 # The same role-id gate as claude-tab.sh; an agent id is a generated file stem, also lower case.
 for pair in "role:$ROLE" "agent:$AGENT"; do
