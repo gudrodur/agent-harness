@@ -198,6 +198,19 @@ test('--model is required, and nothing is launched without it', async () => {
   assert.equal(await exists('launch-args'), false);
 });
 
+// The fleet default model is data, not code in this launcher: a caller that cannot
+// name --model passes OPENCODE_DEFAULT_MODEL (the delegator reads it from the
+// `fleet_default_model` tunable) and the bare launch follows it.
+// Change the env value and the launch follows, which is the proof no literal lives here.
+test('a bare launch follows OPENCODE_DEFAULT_MODEL when --model is absent', async () => {
+  await beacon(WID);
+  addSession('ses_new', MODEL);
+  const r = await tab(['--title', 'opencode: test', '--brief', brief, '--cwd', cwd], { OPENCODE_DEFAULT_MODEL: MODEL });
+  assert.equal(r.code, 0, r.err);
+  const args = await fs.readFile(path.join(stateDir, 'launch-args'), 'utf8');
+  assert.match(args, new RegExp(`--model\\n?${MODEL.replace('/', '\\/')}`));
+});
+
 test('a relative --brief is refused', async () => {
   const r = await tab(['--title', 't', '--brief', 'brief.md', '--model', MODEL, '--cwd', cwd]);
   assert.equal(r.code, 1);
