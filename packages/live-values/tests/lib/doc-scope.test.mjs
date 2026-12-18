@@ -290,3 +290,11 @@ test("collectFiles reads seats/*.md beside docs/*.md, and a repo without seats/ 
   fs.rmSync(path.join(dir, "seats"), { recursive: true });
   assert.deepEqual(rel(), ["docs/a.md"], "no seats/ directory is no seats/ file");
 });
+
+test("checkLocal allows node --test on a local .test.ts file as it does a .test.mjs one", () => {
+  for (const run of ["node --test scripts/x.test.ts", "node --test --test-timeout=60000 skills/s/y.test.ts 2>&1"]) {
+    assert.deepEqual(checkLocal(run, "/"), { ok: true }, run);
+  }
+  assert.equal(checkLocal("node --test scripts/x.sh", "/").ok, false, "only .mjs and .ts files");
+  assert.equal(checkLocal("node --test /tmp/x.test.ts", "/").ok, false, "only under scripts/, skills/, templates/");
+});
