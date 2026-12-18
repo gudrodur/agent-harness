@@ -318,3 +318,17 @@ test("checkLocal refuses node --test paths with dot segments, other extensions a
   }
 });
 
+test("checkLocal refuses dot segments in node script paths", () => {
+  for (const f of ["scripts/../x.mjs", "./scripts/../../tmp/x.mjs", "scripts/./x.mjs", "~/.claude/scripts/../x.mjs", "scripts/a/.."]) {
+    assert.equal(checkLocal(`node ${f}`, "/").ok, false, f);
+  }
+  const root = trackTemp(fs.mkdtempSync(path.join(os.tmpdir(), "doc-scope-nodescript-")));
+  for (const f of ["scripts/a..b/x.mjs", "scripts/x.mjs"]) {
+    fs.mkdirSync(path.join(root, path.dirname(f)), { recursive: true });
+    fs.writeFileSync(path.join(root, f), "x");
+  }
+  for (const f of ["scripts/a..b/x.mjs", "./scripts/x.mjs"]) {
+    assert.deepEqual(checkLocal(`node ${f}`, root), { ok: true }, f);
+  }
+});
+
