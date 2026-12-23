@@ -1,59 +1,54 @@
-# Fails a PR whose commits or description carry an AI authorship marker
-# (a `Co-Authored-By:` trailer naming an AI, or a "Generated with" footer).
-# This is the owner's rule for his repos. Contributions written with an AI are
-# welcome; drop the marker lines and push again.
+# Server-side authorship guard for a repo with no hook or CI of its own.
 #
-# Two checks, because a squash merge copies both into main:
-#   1. every commit message in base..head;
-#   2. the PR description.
-# The body travels through the PR_BODY env var, never interpolated into `run:`.
-# Hosted runner, `pull_request` only, read-only token, no secrets.
-name: ai-authorship-guard
+# Copy this file to .github/workflows/ai-authorship-guard.yml (the name the
+# convention audit looks for) and authorship-check.sh
+# to .github/scripts/authorship-check.sh. A local hook binds only the sessions
+# that run it; this check binds every PR. It extends a plain AI-identity
+# check with an owner allowlist, because a fabricated identity such as
+# `Gudro <gudro@example.com>` is not an AI name and passes an AI-name-only check.
+#
+# The commit checks live in .github/scripts/authorship-check.sh, so the same
+# script runs here and locally. No path filter: a docs-only PR is checked too.
+name: ai-authorship
 
 on:
   pull_request:
-    types: [opened, edited, reopened, synchronize]
+    # `edited`: a marker can be added to the PR body after it is opened.
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
 
+# A newer push to the same PR supersedes the run in flight.
+concurrency:
+  group: ai-authorship-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
-  ai-authorship:
+  guard:
+    name: ai-authorship
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v5
         with:
+          # The whole PR range has to be walkable, not just the tip.
           fetch-depth: 0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: '24'
-      - name: Block AI authorship markers in commits and the PR description
+
+      - name: Commit authors, committers and messages
+        # The PR state gates the skip for an unreachable range: only a
+        # non-open PR may skip it; an open PR with a shallow checkout fails.
         env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-        run: |
-          set -euo pipefail
-          git log --format='%H%n%B%n--end--' "$BASE..$HEAD" > "$RUNNER_TEMP/commits.txt"
-          node --input-type=module <<'JS'
-          import fs from 'node:fs';
-          // A trailer or footer at line start, case-insensitive.
-          const MARKER = /^[ \t]*(?:Co-Authored-By:.*(?:Claude|GPT|\bAI\b|Copilot|Anthropic|OpenAI|Gemini)|_?Generated (?:with|by) \[Claude Code\]|🤖 Generated)/im;
-          const find = (t) => {
-            const m = MARKER.exec(t);
-            if (!m) return null;
-            const end = t.indexOf('\n', m.index);
-            return t.slice(m.index, end < 0 ? undefined : end).trim();
-          };
-          let fail = 0;
-          const log = fs.readFileSync(`${process.env.RUNNER_TEMP}/commits.txt`, 'utf8');
-          for (const chunk of log.split('\n--end--\n')) {
-            const [sha, ...msg] = chunk.split('\n');
-            const hit = find(msg.join('\n'));
-            if (hit) { console.log(`::error::AI authorship marker in commit ${sha.slice(0, 12)}: ${hit}`); fail = 1; }
-          }
-          const body = find(process.env.PR_BODY ?? '');
-          if (body) { console.log(`::error::AI authorship marker in the PR description: ${body}`); fail = 1; }
-          if (!fail) console.log('No AI authorship markers in commits or PR description');
-          process.exit(fail);
-          JS
+          # Via env, never interpolated into the script (see the body step).
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_STATE: ${{ github.event.pull_request.state }}
+        run: bash .github/scripts/authorship-check.sh "$BASE_SHA" "$HEAD_SHA" "$PR_STATE"
+
+      - name: Pull request body
+        env:
+          # Via env, never interpolated into the script: a PR body is
+          # untrusted input, and `${{ }}` inside run: is a shell injection.
+          BODY: ${{ github.event.pull_request.body }}
+        # The same patterns as the commit checks, from the same script: a PR that
+        # describes the policy quotes these strings mid-sentence and must still pass.
+        run: bash .github/scripts/authorship-check.sh --text "The pull request body" <<<"${BODY:-}"
