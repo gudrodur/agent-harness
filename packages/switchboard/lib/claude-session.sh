@@ -99,3 +99,19 @@ claude_live_record_of() { # $1 = session id
 claude_assistant_models() {
   jq -R -r 'fromjson? | select(.type == "assistant") | .message.model // empty | select(startswith("claude-"))' 2>/dev/null
 }
+# The first synthetic auth rejection in a transcript on stdin, one name per
+# line: the row's error (oauth_org_not_allowed) or, without one, its
+# apiErrorCode. A synthetic assistant row is Claude Code's own notice when a
+# turn is rejected before it runs — a subscription or organization the login
+# may not use (#5500) — so only oauth/auth failures count, never an ordinary
+# notice. The real transcript carries error/apiErrorCode at the top level; a
+# nested message.error is read too. -R plus fromjson? skips a half-written
+# last line, as above. Callers use this only on failure paths: a synthetic
+# row before a successful turn proves normally.
+claude_synthetic_auth_error() {
+  jq -R -r 'fromjson?
+    | select(.type == "assistant" and .message.model == "<synthetic>")
+    | ((.error // .message.error // "") as $e | (.apiErrorCode // "") as $c
+       | select(($e | test("oauth|auth"; "i")) or ($c | test("oauth|auth"; "i")))
+       | if $e != "" then $e else $c end)' 2>/dev/null
+}
