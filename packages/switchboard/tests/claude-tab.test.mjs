@@ -343,6 +343,73 @@ test('--seat launches while another seat holds the package-tab slot', async () =
   assert.equal(await stateRows(), `${OTHER_WID} ${other.pid} @other-seat opencode: other\n`);
 });
 
+// The synthetic auth rejection Claude Code writes when the subscription or
+// organization behind the login is not allowed (#5500): an assistant row on
+// "<synthetic>" carrying the oauth error, and no real turn after it.
+const authRejectRows = (extra = []) => [
+  { type: 'user', cwd, message: { role: 'user', content: 'Read the brief' } },
+  {
+    type: 'assistant',
+    cwd,
+    error: 'oauth_org_not_allowed',
+    apiErrorCode: 'oauth_not_allowed_for_organization',
+    message: {
+      model: '<synthetic>',
+      content: [{ type: 'text', text: "Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due" }],
+    },
+  },
+  ...extra,
+];
+const writeSessionRows = (rows) =>
+  fs.writeFile(path.join(stateDir, 'session.jsonl'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+
+test('a first turn rejected oauth_org_not_allowed is NAMED at the 90 s timeout: exit 3, window left open, row retained, CLOSE_WITH printed', async () => {
+  await writeSessionRows(authRejectRows());
+  const r = await tab(full());
+  assert.equal(r.code, 3);
+  assert.match(r.err, /oauth_org_not_allowed/);
+  assert.match(r.err, /new-session\.jsonl/);
+  assert.match(r.out, /^SESSION=.*new-session\.jsonl$/m);
+  assert.match(r.out, new RegExp(`^CLOSE_WITH=.*--close ${WID}$`, 'm'));
+  assert.equal(await exists('closed'), false, 'the window is left open showing the error');
+  assert.match(await stateRows(), new RegExp(`^${WID} `, 'm'), 'the ledger row is retained for --close');
+});
+
+test('--seat form unproven at the timeout prints CLOSE_WITH=kitty @ close-window, so the seat window is launcher-closable', async () => {
+  await writeSessionRows(authRejectRows());
+  const r = await tab(seat());
+  assert.equal(r.code, 3);
+  assert.match(r.err, /oauth_org_not_allowed/);
+  assert.match(r.out, new RegExp(`^CLOSE_WITH=kitty @ close-window --match id:${WID}$`, 'm'));
+  assert.equal(await exists('closed'), false, 'the window is left open');
+});
+
+test('a process that dies after an oauth_org_not_allowed first turn exits 3 NAMING it, not the generic exited message', async () => {
+  // The pid-death shape (#5500 cold boot): the window is gone with its pid, so
+  // the named failure plus the transcript path is the deliverable.
+  await writeSessionRows(authRejectRows());
+  const victim = spawn('/usr/bin/sleep', ['600'], { stdio: 'ignore' });
+  try {
+    await fs.writeFile(path.join(stateDir, 'ls.json'), `[{"tabs":[{"windows":[{"id":${WID},"pid":${victim.pid}},{"id":${OTHER_WID},"pid":${other.pid}}]}]}]`);
+    await fs.writeFile(path.join(stateDir, 'on-sleep'), `#!/usr/bin/env bash\nkill ${victim.pid} 2>/dev/null; exit 0\n`, { mode: 0o755 });
+    const r = await tab(full());
+    assert.equal(r.code, 3, r.err);
+    assert.match(r.err, /oauth_org_not_allowed/);
+    assert.match(r.err, /new-session\.jsonl/);
+    assert.doesNotMatch(r.err, /by hand to see why/);
+  } finally {
+    victim.kill();
+  }
+});
+
+test('a synthetic oauth row followed by a real turn on the asked model still proves', async () => {
+  // The naming must only fire on failure paths: a rejection-shaped notice
+  // before a successful turn proves normally.
+  await writeSessionRows(authRejectRows([{ type: 'assistant', cwd, message: { model: 'claude-opus-5-5', content: [] } }]));
+  const r = await tab(full());
+  assert.equal(r.code, 0, r.err);
+});
+
 // --resume: the transcript is there before the launch, so the proof reads only
 // rows written after it; liveness is the registry's pid plus procStart.
 const SID = '0b5e1c2a-7d4f-4e9a-9c3b-1f2e3d4c5b6a';

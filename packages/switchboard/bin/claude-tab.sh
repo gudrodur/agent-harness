@@ -90,7 +90,10 @@
 #      kitty that stops answering after the launch leaves it open, recorded and
 #      claimed: never relaunch or fall back to headless on 3);
 #      with --reseat, also: the role was not claimed or the old window not retired;
-#      with --role, also: the claim recorded nothing (window left open, look at it)
+#      with --role, also: the claim recorded nothing (window left open, look at it);
+#      a first turn rejected as oauth_org_not_allowed is named with its transcript
+#      (window left open showing the error; if the pid already died, the named
+#      message and transcript path are the deliverable)
 #   4  with --role: the seat started but its role claim was refused or the role store
 #      could not be read; the window was closed, nothing is running, relaunch once the
 #      role is free
@@ -386,20 +389,50 @@ model_ok() {
   esac
 }
 
+# The transcript this launch writes, once Claude Code has created it: the
+# newest .jsonl in the cwd's projects dir that was not there before.
+discover_session() {
+  local f
+  [ -z "$SESSION" ] || return 0
+  for f in $(ls -1t "$TDIR" 2>/dev/null | grep '\.jsonl$'); do
+    case " $BEFORE " in *" $f "*) continue ;; esac
+    SESSION="$TDIR/$f"; break
+  done
+}
+
+# The synthetic auth rejection in this launch's transcript rows, or nothing
+# (lib/claude-session.sh). Read only on failure paths: a synthetic row before
+# a successful turn is ordinary and proves normally.
+auth_error_in_session() {
+  [ -n "$SESSION" ] && [ -f "$SESSION" ] || return 0
+  tail -c +"$((OFFSET + 1))" "$SESSION" 2>/dev/null | claude_synthetic_auth_error | head -1
+}
+
+# How the caller closes this window. --close refuses a window with no state
+# row, so a seat names kitty's own close; a package tab closes through --close.
+print_close_with() {
+  if [ "$SEAT" = 1 ]; then printf 'CLOSE_WITH=kitty @ close-window --match id:%s\n' "$WID"
+  else printf 'CLOSE_WITH=%s --close %s\n' "$0" "$WID"; fi
+}
+
 SESSION="$RESUME_FILE"; GOT=""; BRIDGE=0
 for _ in $(seq 1 45); do
   sleep 2
   if ! kill -0 "$WPID" 2>/dev/null; then
     printf 'WINDOW_ID=%s\n' "$WID"
     sed -i "/^$WID /d" "$STATE" 2>/dev/null || true
+    discover_session
+    AUTH_ERR=$(auth_error_in_session)
+    if [ -n "$AUTH_ERR" ]; then
+      # The window died with its pid, so it cannot be left open showing the
+      # rejection (#5500): the named failure plus the transcript path is the
+      # deliverable, never the generic exited-before-proven teardown.
+      [ -n "$SESSION" ] && printf 'SESSION=%s\n' "$SESSION"
+      die "window $WID exited before it was proven started: its first turn was rejected with $AUTH_ERR (transcript $SESSION) — the subscription or organization behind this login is not allowed to use it; pay or renew at https://claude.ai/settings/billing, or have the organization admin allow it, then relaunch" 3
+    fi
     die "window $WID exited before it was proven started — run $CLAUDE_BIN --model $MODEL by hand to see why" 3
   fi
-  if [ -z "$SESSION" ]; then
-    for f in $(ls -1t "$TDIR" 2>/dev/null | grep '\.jsonl$'); do
-      case " $BEFORE " in *" $f "*) continue ;; esac
-      SESSION="$TDIR/$f"; break
-    done
-  fi
+  discover_session
   [ -n "$SESSION" ] || continue
   # The first assistant turn's model (lib/claude-session.sh says why no grep).
   [ -n "$GOT" ] || GOT=$(tail -c +"$((OFFSET + 1))" "$SESSION" 2>/dev/null | claude_assistant_models | head -1)
@@ -476,10 +509,21 @@ if [ -n "$GOT" ] && { [ "$RC" = 0 ] || [ "$BRIDGE" = 1 ]; }; then
   note "confirmed: session $(basename "$SESSION" .jsonl) on $GOT${RC_NAME:+, Remote Control \"$RC_NAME\"}"
   printf 'SESSION=%s\n' "$SESSION"
   [ -n "$OUT" ] && printf 'OUT=%s\n' "$OUT"
-  # --close refuses a window with no state row, so a seat names kitty's own close.
-  if [ "$SEAT" = 1 ]; then printf 'CLOSE_WITH=kitty @ close-window --match id:%s\n' "$WID"
-  else printf 'CLOSE_WITH=%s --close %s\n' "$0" "$WID"; fi
+  print_close_with
   exit 0
 fi
+AUTH_ERR=$(auth_error_in_session)
+if [ -n "$AUTH_ERR" ]; then
+  # A named auth rejection, not a generic unproven start (#5500): the window
+  # stays open showing the rejection and, for a package tab, its ledger row
+  # stays for --close. The CLOSE_WITH line is printed on this exit-3 path too,
+  # seat form included, so the window is launcher-closable.
+  note "not proven within 90 s: the first turn was rejected with $AUTH_ERR (transcript $SESSION) — the subscription or organization behind this login is not allowed to use it; pay or renew at https://claude.ai/settings/billing, or have the organization admin allow it. Window $WID is left open showing the error; fix that, then relaunch it or close it with the CLOSE_WITH line below."
+  [ -n "$SESSION" ] && printf 'SESSION=%s\n' "$SESSION"
+  print_close_with
+  exit 3
+fi
 note "not proven within 90 s (session=${SESSION:-none} model=${GOT:-none}$([ "$RC" = 1 ] && printf ' bridge=%s' "$BRIDGE")) — go look at window $WID before assuming it is working"
+[ -n "$SESSION" ] && printf 'SESSION=%s\n' "$SESSION"
+print_close_with
 exit 3
