@@ -17,7 +17,7 @@
 // A subagent call (payload.agent_id set) exits 0 untouched: only the main thread drains.
 // Every error path exits 0 with no stdout.
 
-import { mailboxFileDir, readInbox, formatInboxLines, ack } from '../../lib/agent-mailbox.mjs';
+import { mailboxFileDir, readInbox, formatInboxLines, ack, partitionForDrain } from '../../lib/agent-mailbox.mjs';
 
 const readStdin = (timeoutMs = 500) =>
   new Promise((resolve) => {
@@ -49,7 +49,9 @@ try {
   }
   const dir = mailboxFileDir();
   const opts = dir ? { dir } : {};
-  const found = readInbox(sessionId, opts);
+  // A mid-turn point: a young digest row waits for the turn-end drain
+  // (mailbox-stop) instead of interrupting between tool calls.
+  const { deliver: found } = partitionForDrain(readInbox(sessionId, opts) ?? [], 'tool');
   const acked = (found ?? []).filter(({ key, row }) => {
     try {
       ack({ key, id: row.id, deliveredAs: 'tool', ...opts });

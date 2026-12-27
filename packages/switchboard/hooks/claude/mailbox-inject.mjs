@@ -20,7 +20,7 @@
 
 import fs from 'node:fs';
 import { recordPresence } from '../../lib/presence.mjs';
-import { mailboxFileDir, readInbox, claimRoleFromEnv, claimNudgeOnce, formatInboxLines, ack } from '../../lib/agent-mailbox.mjs';
+import { mailboxFileDir, readInbox, claimRoleFromEnv, claimNudgeOnce, formatInboxLines, ack, partitionForDrain } from '../../lib/agent-mailbox.mjs';
 // Whole stdin as a string. Resolves with whatever arrived when the stream
 // ends, errors, or the timeout fires, so the hook never hangs on a half-open
 // pipe. Inlined here (the only use) so this hook ships no library.
@@ -95,6 +95,9 @@ try {
     found = null;
   }
   if (found) {
+    // UserPromptSubmit is a mid-turn-style point for the digest hold: a young
+    // digest row waits for the turn-end drain (mailbox-stop), unacked.
+    found = partitionForDrain(found, 'prompt').deliver;
     for (const { key, row } of found) {
       try {
         ack({ key, id: row.id, deliveredAs: 'prompt', ...opts });

@@ -2,8 +2,9 @@
 // Send a message to another agent through its mailbox and prove delivery by
 // the consumer's own ack row, not by reading a screen. Same flag vocabulary as kitty-send.sh, so callers change one
 // command name: --to, --text, --file, --now, --stop, --idle-when, --queue,
-// --deadline. Priority mapping: --now (and a bare --text) is `now`,
-// --stop is `stop`, --idle-when is `idle`, --queue is `queue`. A window id
+// --digest, --deadline. Priority mapping: --now (and a bare --text) is `now`,
+// --stop is `stop`, --idle-when is `idle`, --queue is `queue`, --digest is
+// `digest` (parked for the recipient's turn-end drain). A window id
 // resolves by the window id the recipient recorded in its beacon
 // (KITTY_WINDOW_ID, via mailbox-inject), not by cwd, so two sessions sharing
 // one cwd stay addressable. Exit 0 on ack. After an unacked wait the sender
@@ -140,7 +141,7 @@ const warnNoLiveSeats = (seats = listSeats()) => {
 };
 const usage = () => `Usage:
   agent-send.mjs --to <window-id|window:<id>|title-substring|mailbox-key|ses_id> (--text LINE | --file PATH)
-                 [--now | --stop | --idle-when REGEX | --queue] [--deadline N] [--no-wait] [--require-holder] [--verbose] [--topic SLUG [--topic-window MIN] [--force-topic]]
+                 [--now | --stop | --idle-when REGEX | --queue | --digest] [--deadline N] [--no-wait] [--require-holder] [--verbose] [--topic SLUG [--topic-window MIN] [--force-topic]]
   agent-send.mjs --read [--as <session-id>]
   agent-send.mjs --cancel --id <row-id> [--to <mailbox-key>]
   agent-send.mjs --status --id <row-id>
@@ -171,6 +172,14 @@ const usage = () => `Usage:
                 send to an idle seat. The wait is unbounded unless --deadline
                 caps it, and a recipient with no kitty window to read waits
                 for its own drain
+  --digest      priority digest: park the row for the recipient's turn-end
+                drain instead of interrupting it. Nothing is typed, posted to
+                an OpenCode server, or waited on: exit 3 (pending), like
+                --no-wait, and the row is released at the recipient's turn end
+                (or at any drain once it is older than
+                AGENT_SWITCHBOARD_DIGEST_MAX_HOLD_MS, default 30 min). For a
+                periodic record-only note that must not land mid-turn.
+                Refuses --now, --stop, --queue, --idle-when and --deadline
   --no-wait     return as soon as the mailbox row is durably written: exit 3,
                 no ack wait, no idle typing, no kitty fallback. The recipient
                 takes the row at its next tool call, prompt or turn end; an
@@ -638,6 +647,7 @@ const main = (argv) => {
   let who = false;
   let json = false;
   let noWait = false;
+  let digest = false;
   let requireHolder = false;
   const rest = [...argv];
   while (rest.length > 0) {
@@ -658,6 +668,7 @@ const main = (argv) => {
     }
     else if (a === '--deadline') deadline = need('--deadline');
     else if (a === '--no-wait') noWait = true;
+    else if (a === '--digest') digest = true;
     else if (a === '--require-holder') requireHolder = true;
     else if (a === '--verbose') verbose = true;
     else if (a === '--topic-window') {
@@ -692,7 +703,7 @@ const main = (argv) => {
   }
   if (statusQuery) {
     if (rowId == null) die('--status needs --id <row-id>');
-    if (to != null || text != null || file != null || mode != null || cancel || read || who || asSession != null || claimRoleName != null || releaseRoleName != null || takeOver || deadline != null || noWait || topic != null || forceTopic || topicWindowSet || idleWhen != null || json) die('--status takes only --id (and --verbose)');
+    if (to != null || text != null || file != null || mode != null || cancel || read || who || asSession != null || claimRoleName != null || releaseRoleName != null || takeOver || deadline != null || noWait || digest || topic != null || forceTopic || topicWindowSet || idleWhen != null || json) die('--status takes only --id (and --verbose)');
   }
   // Inbox read: print this session's unacked rows and ack them, the pull path
   // for a session whose hook prompt has not delivered them yet (host-agent
@@ -969,11 +980,15 @@ const main = (argv) => {
   };
   if (text == null || text === '') die('pass --text LINE or --file PATH');
   if (deadline != null && !/^\d+$/.test(deadline)) die('--deadline must be a number of seconds');
-  const priority = mode ?? 'now';
+  const priority = digest ? 'digest' : (mode ?? 'now');
   // --no-wait only leaves a mailbox row; --now, --stop and --idle-when promise an
   // interrupt or a parked proof it would silently drop.
   if (noWait && deadline != null) die('--no-wait returns at once and has no wait to bound: drop --deadline, or drop --no-wait', 2);
   if (noWait && ['now', 'stop', 'idle'].includes(mode)) die('--no-wait only writes a mailbox row and cannot interrupt: use it bare or with --queue, not with --now, --stop or --idle-when', 2);
+  // --digest likewise only leaves a mailbox row, held for the turn-end drain;
+  // combined with an interrupt mode it would promise the opposite of the hold.
+  if (digest && mode != null) die('--digest holds the row for the recipient turn end and never interrupts: drop --digest, or drop the --now/--stop/--queue/--idle-when mode', 2);
+  if (digest && deadline != null) die('--digest returns as soon as the row is parked (exit 3) and has no wait to bound: drop --deadline, or drop --digest', 2);
   // Default ack wait: 120 s for a recipient that can ack while idle (a
   // consumer with an idle poll acks within seconds; a busy consumer acks at its next
   // tool boundary). A Claude Code consumer drains its mailbox on PostToolUse
@@ -1176,13 +1191,16 @@ const main = (argv) => {
   const kittyFallback = (why, queueKey = null, { requeueOnNothing = false } = {}) => {
     const t = recipient?.role != null ? recipient.beaconWindowId : to;
     refuseEnding(t);
-    // --no-wait only writes a mailbox row: never type, never wait on a proof.
-    if (noWait) {
-      if (queueKey == null) die(`${why}; --no-wait only queues, there is no mailbox to queue in, so nothing was sent and nothing is queued`);
+    // --no-wait and --digest only write a mailbox row: never type, never wait
+    // on a proof (--digest additionally never posts to an OpenCode server;
+    // see deliverThroughServer).
+    if (noWait || digest) {
+      const parkFlag = digest ? '--digest' : '--no-wait';
+      if (queueKey == null) die(`${why}; ${parkFlag} only queues, there is no mailbox to queue in, so nothing was sent and nothing is queued`);
       const nrow = appendMessage({ to: queueKey, from: recipientKey({ cwd: process.cwd(), sessionId: senderSessionId }), priority, text, topic, id: takeRowId() });
       verdict(
-        `agent-send: queued for ${to} (${why}), delivered at its next prompt (id ${nrow.id}; exit 3: pending, do not resend; --cancel --id ${nrow.id} withdraws)\n`,
-        `agent-send: ${why}; --no-wait: queued ${nrow.id} for ${queueKey} in ${mailboxPath(queueKey)}, nothing typed (exit 3: not delivered yet, do not resend; withdraw with --cancel --id ${nrow.id})\n`,
+        `agent-send: queued for ${to} (${why}), delivered ${digest ? 'at its turn end' : 'at its next prompt'} (id ${nrow.id}; exit 3: pending, do not resend; --cancel --id ${nrow.id} withdraws)\n`,
+        `agent-send: ${why}; ${parkFlag}: queued ${nrow.id} for ${queueKey} in ${mailboxPath(queueKey)}, nothing typed (exit 3: not delivered yet, do not resend; withdraw with --cancel --id ${nrow.id})\n`,
       );
       process.exit(3);
     }
@@ -1388,7 +1406,10 @@ const main = (argv) => {
   // of the two answered and why. --no-wait keeps its promise (one durable row,
   // no call), and --read/--who/--status never come here.
   const deliverThroughServer = () => {
-    if (noWait) return false;
+    // --digest rows park in the mailbox: a server steer lands before the next
+    // model call, which is exactly the mid-turn interruption the hold exists
+    // to avoid. The recipient's turn-end drain releases the row instead.
+    if (noWait || digest) return false;
     if (!isOpencodeSessionId(recipient.sessionId)) return false;
     // Always steer. The server's `queue` delivery waits for the end of the
     // current work, and a seat looping inside one turn (the supervisor's merge
@@ -1479,7 +1500,7 @@ const main = (argv) => {
   if (recipient.beaconless === true && recipient.windowId == null) {
     die(
       `session ${recipient.sessionId} has no presence beacon, and ` +
-      (noWait ? '--no-wait does not call its OpenCode server' : 'its OpenCode server did not take the prompt (none answered, or it does not know the session)') +
+      ((noWait || digest) ? `${digest ? '--digest' : '--no-wait'} does not call its OpenCode server` : 'its OpenCode server did not take the prompt (none answered, or it does not know the session)') +
       '; nothing was sent and nothing is queued',
       1,
     );
@@ -1514,8 +1535,8 @@ const main = (argv) => {
     );
     pendingHint(id);
   };
-  if (noWait) {
-    pendingLine(row.id);
+  if (noWait || digest) {
+    pendingLine(row.id, undefined, '', null, null, digest ? 'at its turn end' : undefined);
     process.exit(3);
   }
   // A --queue send may wait unbounded; in the quiet default nothing else prints
