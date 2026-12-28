@@ -99,7 +99,11 @@ export const partitionForDrain = (found, point, { now = Date.now(), maxHoldMs = 
       continue;
     }
     const ts = Date.parse(row.ts ?? '');
-    const ageMs = Number.isFinite(ts) ? now - ts : Infinity;
+    // Clamp at zero: a row stamped ahead of this clock counts as just-arrived
+    // (age 0), so a switched-off hold (maxHoldMs 0) releases it at once per
+    // the documented contract, and at the default max-hold it stays held
+    // until turn end or ts + max-hold rather than expiring for its skew.
+    const ageMs = Number.isFinite(ts) ? Math.max(0, now - ts) : Infinity;
     (ageMs < maxHoldMs ? held : deliver).push(entry);
   }
   return { deliver, held };
