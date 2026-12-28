@@ -58,7 +58,52 @@ export const MAILBOX_DIR =
   process.env.AGENT_SWITCHBOARD_MAILBOX_DIR ?? process.env.AGENT_MAILBOX_DIR ?? path.join(switchboardDir(), 'mailbox');
 
 // Priorities the sender accepts; the consumer maps each to a delivery mode.
-export const PRIORITIES = ['now', 'stop', 'idle', 'queue'];
+// `digest` is the hold-me-until-turn-end priority: a periodic record-only note
+// the recipient drains at its turn end instead of mid-turn (partitionForDrain).
+export const PRIORITIES = ['now', 'stop', 'idle', 'queue', 'digest'];
+
+// How long a digest row may be held at a mid-turn drain point before it
+// releases anyway (AGENT_SWITCHBOARD_DIGEST_MAX_HOLD_MS, default 30 min; 0
+// switches the hold off entirely — every digest row then releases at once).
+// Invalid values fall back to the default, the tunable pattern used across
+// the store (docs/configuration.md). The hold is a courtesy for seats in long
+// turns, never a reason mail waits forever on a seat that never ends one.
+export const DIGEST_MAX_HOLD_MS_DEFAULT = 30 * 60_000;
+export const digestMaxHoldMs = (env = process.env) => {
+  const raw = env?.AGENT_SWITCHBOARD_DIGEST_MAX_HOLD_MS;
+  if (raw == null || raw === '') return DIGEST_MAX_HOLD_MS_DEFAULT;
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= 0 ? value : DIGEST_MAX_HOLD_MS_DEFAULT;
+};
+
+// Drain points a consumer may name. tool/prompt/steer land while the
+// recipient is working (mid-turn); stop/idle are its turn-end points.
+export const DRAIN_POINTS = Object.freeze(['tool', 'prompt', 'steer', 'stop', 'idle']);
+
+// Split one inbox read into what this drain may deliver now and what it must
+// leave queued. `found` is readInbox's [{key, row}] shape (a bare row works
+// too). A digest row younger than the max-hold is held only at a mid-turn
+// point; turn-end points release everything, and so do an unknown point and
+// a row whose timestamp does not parse — fail-open, mail is never lost by
+// holding it. Held rows stay ordinary unacked rows: partitioning acks and
+// withdraws nothing, so a held row survives a restart and reaches the next
+// holder of a role queue like any other. Unlabeled rows are never held.
+export const partitionForDrain = (found, point, { now = Date.now(), maxHoldMs = digestMaxHoldMs() } = {}) => {
+  const deliver = [];
+  const held = [];
+  const midTurn = point === 'tool' || point === 'prompt' || point === 'steer';
+  for (const entry of found ?? []) {
+    const row = entry?.row ?? entry;
+    if (!midTurn || row?.priority !== 'digest') {
+      deliver.push(entry);
+      continue;
+    }
+    const ts = Date.parse(row.ts ?? '');
+    const ageMs = Number.isFinite(ts) ? now - ts : Infinity;
+    (ageMs < maxHoldMs ? held : deliver).push(entry);
+  }
+  return { deliver, held };
+};
 
 // Delivery labels consumers write in the ack row's deliveredAs. Closed set:
 // prompt (mailbox-inject hook), tool (mailbox-tool hook), stop (mailbox-stop hook), mcp (read_inbox), typed (kitty fallback),

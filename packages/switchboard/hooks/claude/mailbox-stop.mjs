@@ -13,7 +13,7 @@
 // Every error path exits 0 with no stdout.
 
 import fs from 'node:fs';
-import { mailboxFileDir, readInbox, formatInboxLines, ack } from '../../lib/agent-mailbox.mjs';
+import { mailboxFileDir, readInbox, formatInboxLines, ack, partitionForDrain } from '../../lib/agent-mailbox.mjs';
 
 const readStdin = (timeoutMs = 500) =>
   new Promise((resolve) => {
@@ -55,7 +55,9 @@ try {
   const dir = mailboxFileDir();
   const opts = dir ? { dir } : {};
   if (dir) assertMailboxReadable(dir);
-  const found = readInbox(sessionId, opts);
+  // The turn-end point: the partition releases digest rows held back at the
+  // mid-turn drains, so they land here, combined with everything else.
+  const { deliver: found } = partitionForDrain(readInbox(sessionId, opts) ?? [], 'stop');
   // Only a row whose ack landed is shown: an unacked row would block every
   // later Stop too, and the turn would never end. A row that could not be
   // acked waits for the next prompt, as before this hook.
