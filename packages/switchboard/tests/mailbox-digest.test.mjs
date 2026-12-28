@@ -69,8 +69,13 @@ test('digest rows are held at tool/prompt/steer and released at stop/idle; other
   appendMessage({ to: '-r__s1', from: 'boss', priority: 'now', text: 'NOW-NOTE', dir: mboxDir });
   appendMessage({ to: '-r__s1', from: 'boss', priority: 'queue', text: 'QUEUE-NOTE', dir: mboxDir });
   // A row written before the digest priority existed, with no priority at all:
-  // fail-open means immediate at every point.
-  appendMessage({ to: '-r__s1', from: 'old', priority: 'queue', text: 'UNLABELED-NOTE', dir: mboxDir });
+  // fail-open means immediate at every point. appendMessage's closed set
+  // rejects an absent priority, so such a row only arrives via disk or an
+  // older writer; write it straight to the store file, bypassing append.
+  fs.appendFileSync(
+    path.join(mboxDir, '-r__s1.jsonl'),
+    `${JSON.stringify({ id: 'unlabeled-1', ts: new Date().toISOString(), from: 'old', to: '-r__s1', text: 'UNLABELED-NOTE' })}\n`,
+  );
   const found = readUnacked('-r__s1', { dir: mboxDir }).map((row) => ({ key: '-r__s1', row }));
 
   for (const point of ['tool', 'prompt', 'steer']) {
@@ -95,6 +100,22 @@ test('a digest row older than the max-hold releases at any point', () => {
   const { deliver, held } = partitionForDrain(found, 'tool');
   assert.deepEqual(texts(deliver), ['OLD-DIGEST']);
   assert.deepEqual(texts(held), ['FRESH-DIGEST']);
+});
+
+test('a future-stamped digest row releases at once when the hold is off, and is still held at the default max-hold', () => {
+  // A row stamped ahead of the reader clock has negative age. The documented
+  // contract is that maxHoldMs 0 switches the hold off entirely (every digest
+  // row releases at once), future-stamped ones included; at the default
+  // max-hold the same row is still young and stays held mid-turn.
+  const now = Date.now();
+  appendMessage({ to: '-r__s3', from: 'watch', priority: 'digest', text: 'FUTURE-DIGEST', now: now + 60 * 60_000, dir: mboxDir });
+  const found = readUnacked('-r__s3', { dir: mboxDir }).map((row) => ({ key: '-r__s3', row }));
+  const off = partitionForDrain(found, 'tool', { now, maxHoldMs: 0 });
+  assert.deepEqual(texts(off.deliver), ['FUTURE-DIGEST'], 'hold off: a future-stamped digest row releases at once');
+  assert.deepEqual(off.held, []);
+  const heldByDefault = partitionForDrain(found, 'tool', { now, maxHoldMs: 30 * 60_000 });
+  assert.deepEqual(texts(heldByDefault.held), ['FUTURE-DIGEST'], 'default max-hold: the clamp must not leak a future row mid-turn');
+  assert.deepEqual(heldByDefault.deliver, []);
 });
 
 test('the max-hold tunable defaults to 30 minutes and invalid values fall back to it', () => {
