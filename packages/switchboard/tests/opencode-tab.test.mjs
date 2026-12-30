@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -790,6 +791,76 @@ test('a --server that never answers within the probe bound is not alive', async 
     await new Promise((resolve) => srv.close(resolve));
   }
 });
+
+// A server that answers, but slowly: the delay is the fixture and the
+// OPENCODE_TAB_SERVER_PROBE_TIMEOUT_MS knob is what changes the verdict. The
+// answer is a 401: any HTTP answer means alive.
+const delayedServer = async (delayMs) => {
+  const sockets = new Set();
+  const srv = http.createServer((req, res) => {
+    const t = setTimeout(() => {
+      if (!res.destroyed) {
+        res.writeHead(401);
+        res.end('{}');
+      }
+    }, delayMs);
+    req.socket.on('close', () => clearTimeout(t));
+  });
+  srv.on('connection', (s) => {
+    sockets.add(s);
+    s.on('close', () => sockets.delete(s));
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  return {
+    url: `http://127.0.0.1:${srv.address().port}`,
+    close: async () => {
+      for (const s of sockets) s.destroy();
+      await new Promise((resolve) => srv.close(resolve));
+    },
+  };
+};
+
+test('a --server slower than the 2000 ms default is alive when OPENCODE_TAB_SERVER_PROBE_TIMEOUT_MS raises the bound', async () => {
+  const slow = await delayedServer(2600);
+  try {
+    await beacon(WID);
+    addSession('ses_new', MODEL);
+    const r = await tab([...full(), '--server', slow.url], { OPENCODE_TAB_SERVER_PROBE_TIMEOUT_MS: '8000' });
+    assert.equal(r.code, 0, r.err);
+    assert.equal(await exists('launch-args'), true);
+  } finally {
+    await slow.close();
+  }
+});
+
+test('OPENCODE_TAB_SERVER_PROBE_TIMEOUT_MS below the answer time refuses fast, before any tab opens', async () => {
+  const slow = await delayedServer(900);
+  try {
+    const started = Date.now();
+    const r = await tab([...full(), '--server', slow.url], { OPENCODE_TAB_SERVER_PROBE_TIMEOUT_MS: '150' });
+    assert.equal(r.code, 1, r.err);
+    assert.match(r.err, new RegExp(`shared server at ${reEsc(slow.url)} is not answering; nothing launched`));
+    assert.equal(await exists('launch-args'), false);
+    assert.ok(Date.now() - started < 1800, 'the lowered bound, not the 2000 ms default, decided it');
+  } finally {
+    await slow.close();
+  }
+});
+
+for (const [bad, id] of [['banana', 'ses_banana'], ['0', 'ses_zero']]) {
+  test(`an invalid OPENCODE_TAB_SERVER_PROBE_TIMEOUT_MS (${bad}) falls back to 2000 ms with a note`, async () => {
+    const slow = await delayedServer(300);
+    try {
+      await beacon(WID);
+      addSession(id, MODEL);
+      const r = await tab([...full(), '--server', slow.url], { OPENCODE_TAB_SERVER_PROBE_TIMEOUT_MS: bad });
+      assert.equal(r.code, 0, r.err);
+      assert.match(r.err, new RegExp(`OPENCODE_TAB_SERVER_PROBE_TIMEOUT_MS=${bad} .*2000`));
+    } finally {
+      await slow.close();
+    }
+  });
+}
 
 // The post-launch failure used to tell the caller to run the launcher by hand,
 // which cannot work (`requires a TTY stdout`). It names the client's log and the
