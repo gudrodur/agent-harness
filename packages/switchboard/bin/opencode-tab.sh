@@ -19,10 +19,11 @@
 #                  of a private one (`--standalone`, the default), so a client
 #                  attached to the shared background service, such as the phone
 #                  app, can see the session. The URL has no default here: say it.
-#                  The server is probed once, bounded at 2 s, before the tab
-#                  opens: a server that does not answer is refused with exit 1
-#                  and nothing launched. Any HTTP answer means alive, 401
-#                  included.
+#                  The server is probed once, bounded at
+#                  OPENCODE_TAB_SERVER_PROBE_TIMEOUT_MS milliseconds
+#                  (default 2000), before the tab opens: a server that does
+#                  not answer is refused with exit 1 and nothing launched.
+#                  Any HTTP answer means alive, 401 included.
 #   --no-probe     skip the pre-launch probe: one headless `opencode run` on
 #                  --model that must answer, so a provider that returns 402 or
 #                  hangs is refused before a tab opens (OPENCODE_TAB_PROBE_TIMEOUT
@@ -261,7 +262,9 @@ MSG="Read $BRIEF and carry it out in full. Run the commands rather than reasonin
 # 2026-12-12T03:21:03Z a launch attached a tab to a server that had stopped
 # answering, opencode's client exited on "Could not reach server ...", and the
 # window closed under the launcher: the tab and a seat launch were wasted. One
-# request to the server's own location route, bounded at 2 s, decides it here.
+# request to the server's own location route, bounded at
+# OPENCODE_TAB_SERVER_PROBE_TIMEOUT_MS (default 2000 ms; a slow-but-alive
+# server behind a tunnel can need more), decides it here.
 # ANY HTTP status is alive, 401 included: a server that demands auth is up. Only
 # a connection that never answered (refused, no DNS, no TLS, timeout) is dead.
 #
@@ -271,15 +274,25 @@ MSG="Read $BRIEF and carry it out in full. Run the commands rather than reasonin
 # while the probe has the URL the caller gave. Exit status is the answer: 0
 # answered, 1 did not.
 probe_server() { # $1 server URL
+  local ms="${OPENCODE_TAB_SERVER_PROBE_TIMEOUT_MS:-2000}"
+  case "$ms" in
+    *[!0-9]*|0)
+      printf 'opencode-tab: OPENCODE_TAB_SERVER_PROBE_TIMEOUT_MS=%s is not a positive integer; using the 2000 ms default\n' "$ms" >&2
+      ms=2000 ;;
+  esac
+  if [ "$ms" -le 0 ]; then
+    printf 'opencode-tab: OPENCODE_TAB_SERVER_PROBE_TIMEOUT_MS=%s is not a positive integer; using the 2000 ms default\n' "$ms" >&2
+    ms=2000
+  fi
   node --input-type=module -e '
     try {
-      const r = await fetch(process.argv[1], { signal: AbortSignal.timeout(2000) });
+      const r = await fetch(process.argv[1], { signal: AbortSignal.timeout(Number(process.argv[2])) });
       await r.body?.cancel();
       process.exit(0);
     } catch {
       process.exit(1);
     }
-  ' "${1%/}/api/debug/location"
+  ' "${1%/}/api/debug/location" "$ms"
 }
 
 # The probe: one headless run on the asked model, before any tab opens. A
