@@ -17,7 +17,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { isolatedEnv } from './helpers/isolate-env.mjs';
 import { recordPresence } from '../lib/presence.mjs';
-import { recipientKey, resolveRecipient, readUnacked } from '../lib/agent-mailbox.mjs';
+import { recipientKey, resolveRecipient, readUnacked, appendMessage, liveRoleHolder } from '../lib/agent-mailbox.mjs';
 
 const SEND = fileURLToPath(new URL('../bin/agent-send.mjs', import.meta.url));
 const INJECT = fileURLToPath(new URL('../hooks/claude/mailbox-inject.mjs', import.meta.url));
@@ -192,6 +192,35 @@ test('--release-role drops only a role this session holds', async () => {
   assert.equal(send(['--release-role', 'keep-b'], { CLAUDE_CODE_SESSION_ID: 'releaser-1' }).status, 0);
   assert.equal(send(['--release-role', 'other-c'], { CLAUDE_CODE_SESSION_ID: 'other-1' }).status, 0);
   await withDb((db) => assert.deepEqual(rolesForSession(db, 'releaser-1'), []));
+});
+
+test('--claim-role records a presence beacon, so the claimed role is live at once', async () => {
+  // A claim made outside a prompt tick (a hand-run --claim-role) used to leave
+  // no beacon: another session asking who holds the role found nobody live
+  // until the claimer's next self-tick.
+  const r = send(['--claim-role', 'beacon-role-a'], { CLAUDE_CODE_SESSION_ID: 'claimer-beacon-1' });
+  assert.equal(r.status, 0, r.stderr);
+  await withDb((db) => {
+    const live = liveRoleHolder(db, 'beacon-role-a', { sessionId: 'someone-else' });
+    assert.equal(live?.session_id, 'claimer-beacon-1');
+  });
+  assert.equal(send(['--release-role', 'beacon-role-a'], { CLAUDE_CODE_SESSION_ID: 'claimer-beacon-1' }).status, 0);
+});
+
+test('--release-role refuses while the role queue holds unacked rows', async () => {
+  const { roleHolder } = await roles();
+  assert.equal(send(['--claim-role', 'queue-role-a'], { CLAUDE_CODE_SESSION_ID: 'queue-holder-1' }).status, 0);
+  appendMessage({ to: 'role:queue-role-a', from: 'role-queue-sender', priority: 'now', text: 'waiting for the holder' });
+  const refused = send(['--release-role', 'queue-role-a'], { CLAUDE_CODE_SESSION_ID: 'queue-holder-1' });
+  assert.equal(refused.status, 12, refused.stderr);
+  assert.match(refused.stderr, /1 unacked row\(s\)/);
+  assert.match(refused.stderr, /--read --as queue-holder-1/);
+  await withDb((db) => assert.equal(roleHolder(db, 'queue-role-a').session_id, 'queue-holder-1'));
+  // Draining the queue is the way out: --read acks the role rows, then the
+  // release goes through.
+  const read = send(['--read', '--as', 'queue-holder-1']);
+  assert.equal(read.status, 0, read.stderr);
+  assert.equal(send(['--release-role', 'queue-role-a'], { CLAUDE_CODE_SESSION_ID: 'queue-holder-1' }).status, 0);
 });
 
 test('an unknown window id lists same-repo seats and role holders to use instead', () => {
@@ -416,7 +445,11 @@ test('--claim-role says which store it wrote to, and warns when no seat is live 
   const r = send(['--claim-role', 'lonely-seat'], { AGENT_SWITCHBOARD_DB: db, CLAUDE_CODE_SESSION_ID: 'lonely-1' });
   assert.equal(r.status, 0, r.stderr);
   assert.ok(r.stderr.includes(`now holds role lonely-seat in ${db}`), r.stderr);
-  assert.match(r.stderr, noSeats(db));
+  // The claim records the claimer's beacon, so the store is no longer empty
+  // of live seats: no warning, and --who in that store lists the claimer.
+  assert.doesNotMatch(r.stderr, /no live seats/);
+  const whoLonely = send(['--who', '--json'], { AGENT_SWITCHBOARD_DB: db });
+  assert.ok(JSON.parse(whoLonely.stdout).some((s) => s.sessionId === 'lonely-1'), whoLonely.stdout);
 
   beacon('claimer-live', '/repo/proj', { windowId: 109 });
   const live = send(['--claim-role', 'busy-seat'], { CLAUDE_CODE_SESSION_ID: 'claimer-live' });
