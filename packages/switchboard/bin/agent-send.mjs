@@ -92,6 +92,7 @@ import {
   presenceSource,
   pruneStale,
   readUnacked,
+  readUnackedByRoles,
   readInbox,
   readPresenceBeacons,
   kittyWindows,
@@ -104,12 +105,12 @@ import {
   resolveRecipient,
   waitForAck,
 } from '../lib/agent-mailbox.mjs';
-import { claudeSessionsDir, procStat, switchboardDir } from '../lib/presence.mjs';
+import { claudeSessionsDir, procStat, recordPresence, switchboardDir } from '../lib/presence.mjs';
 import { kittyLs, kittyKnownDown, flattenWindows } from '../lib/kitty-ls.mjs';
 import { isOpencodeSessionId, parsePromptStream } from '../lib/opencode-server.mjs';
 import { senderSessionIdFromEnv } from '../lib/session-id.mjs';
 import { nextDelay } from '../lib/backoff.mjs';
-import { claimRole, describeReopen, SEAT_CLOSED, releaseRole, validateRoleName, withRolesDb } from '../lib/seat-roles.mjs';
+import { claimRole, describeReopen, roleHolder, SEAT_CLOSED, releaseRole, validateRoleName, withRolesDb } from '../lib/seat-roles.mjs';
 import { recordHandover } from '../lib/seat-handover.mjs';
 import { defaultStorePath, isStoreBusy } from '../lib/store.mjs';
 import { typingVerdict, proofVerdict, endingVerdict, seatPromptReading, windowIsBusy as recordIsBusy, PROVEN, REFUSED, ENDING_BACKGROUND } from '../lib/typing-proof.mjs';
@@ -315,7 +316,8 @@ const usage = () => `Usage:
         holder row is not the one a --take-over was authorised for (nothing
         changed), or the session sent its LOKA-DONE marker and has finished
         (no resume proven)
-    12  --release-role refused: another session holds the role (nothing changed)
+    12  --release-role refused: another session holds the role, or the role
+        still holds unacked rows queued for it (nothing changed either way)
     13  --cancel found the row already delivered or already withdrawn (nothing written);
         --status: the row was withdrawn
     14  --cancel or --status found no row with that id (nothing written)
@@ -749,6 +751,17 @@ const main = (argv) => {
     try { validateRoleName(releaseRoleName); } catch (e) { die(e.message); }
     const sessionId = asSession ?? senderSessionIdFromEnv();
     if (sessionId == null) die('--release-role needs --as <session-id> outside a host-agent session');
+    // Releasing while mail queued for the role is still unread would orphan
+    // that queue: only a holder can drain it, and after the release nobody
+    // holds the role until someone claims it. Refuse like the other-holder
+    // case below (exit 12, nothing changed) and name the way out.
+    const heldByCaller = withRolesDb((db) => roleHolder(db, releaseRoleName))?.session_id === String(sessionId);
+    if (heldByCaller) {
+      const pending = readUnackedByRoles([releaseRoleName]).length;
+      if (pending > 0) {
+        die(`--release-role refused: role ${releaseRoleName} still holds ${pending} unacked row(s) queued for it; it was not released. Read them first (agent-send --read --as ${sessionId}), then release`, 12);
+      }
+    }
     const outcome = withRolesDb((db) => releaseRole(db, { role: releaseRoleName, sessionId }));
     if (outcome.holder) {
       const h = outcome.holder;
@@ -864,6 +877,17 @@ const main = (argv) => {
         roleEvent: true,
         text: `role ${claimRoleName} was taken over by window ${wid ?? '(unknown)'} (session ${sessionId}); mail addressed to role:${claimRoleName} no longer reaches you`,
       });
+    }
+    // A claim made here, outside a prompt tick, records the claimer's own
+    // beacon too: without one, liveRoleHolder reads the claimed role as
+    // holderless (and mail to it queues for a "next claimant" who already
+    // claimed it) until the claimer's next self-tick. Presence is advisory,
+    // so a failed beacon never unclaims the role.
+    try {
+      const win = wid != null && wid !== '' ? Number(wid) : null;
+      recordPresence({ cwd: process.cwd(), sessionId, mailbox: true, windowId: Number.isFinite(win) ? win : null });
+    } catch {
+      // Best-effort — the claim itself already landed.
     }
     if (reopened) process.stderr.write(`agent-send: ${describeReopen(sessionId, reopened)}\n`);
     process.stderr.write(`agent-send: ${sessionId} now holds role ${claimRoleName} in ${defaultStorePath()}${prev && prev !== sessionId ? ` (took over from ${prev}${displacedLive ? ', who was notified' : ''})` : ''}\n`);
