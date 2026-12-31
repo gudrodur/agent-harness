@@ -580,6 +580,30 @@ test('no beacon in the store: the launcher records one from the session and wind
   }
 });
 
+// A beacon for this window that names some other (or no real) session is not bindable to the session this
+// launch proved: seat tools bind a windowless or misnamed beacon only through a session id it actually
+// carries. The launcher therefore records its own beacon — session, window and client pid — whenever the
+// window's beacon does not already name the proved session, not only when no beacon is there at all.
+test('a beacon naming another session: the launcher records one naming the session it proved', async () => {
+  const sbDir = await fs.mkdtemp(path.join(os.tmpdir(), 'octab-sb-'));
+  const lib = fileURLToPath(new URL('../lib/presence.mjs', import.meta.url));
+  await fs.writeFile(path.join(stateDir, 'presence.json'), JSON.stringify({ beacons: [{ sessionId: 'ses_someone_else', windowId: WID }] }));
+  addSession('ses_new', MODEL);
+  try {
+    const r = await tab(full(), { AGENT_SWITCHBOARD_DIR: sbDir });
+    assert.equal(r.code, 0, `${r.out}${r.err}`);
+    assert.match(r.out, /SESSION=ses_new/);
+    assert.match(r.err, /this launcher recorded one/);
+    const read = await run(process.execPath, ['--input-type=module', '-e',
+      'const p = await import(process.argv[1]); const rows = p.readAllPresence(); console.log(JSON.stringify(rows.map((b) => ({ s: b.sessionId, w: b.windowId }))));',
+      lib], { env: isolatedEnv({ AGENT_SWITCHBOARD_DIR: sbDir }) });
+    const rows = JSON.parse(read.stdout.trim());
+    assert.deepEqual(rows, [{ s: 'ses_new', w: WID }]);
+  } finally {
+    await fs.rm(sbDir, { recursive: true, force: true });
+  }
+});
+
 test('a session older than the launch is not taken as proof', async () => {
   await beacon(WID);
   addSession('ses_old', MODEL, { at: Date.now() - 600_000 });

@@ -533,7 +533,15 @@ fi
 # and no name cannot be told from any other; it must still be listed by --who and closable by
 # the CLOSE_WITH line below.
 if [ -n "$SESSION" ]; then
-  if [ "$beacon" = 1 ]; then
+  # A beacon for this window that names another session (or none) does not bind the session proved here:
+  # readers bind a seat by the session id its beacon carries, so only a beacon naming THIS session counts
+  # as confirmed; any other case records this launch's own beacon below.
+  beacon_named=0
+  if printf '%s' "$(presence_json 2>/dev/null || true)" | jq -e --argjson w "$WID" --arg s "$SESSION" \
+       '.beacons[] | select(.windowId == $w and .sessionId == $s)' >/dev/null 2>&1; then
+    beacon_named=1
+  fi
+  if [ "$beacon_named" = 1 ]; then
     note "confirmed: presence beacon for window $WID, session $SESSION on $GOT"
   else
     record_launch_beacon "$SESSION" "$WID" "$WPID" \
