@@ -223,6 +223,63 @@ test('--release-role refuses while the role queue holds unacked rows', async () 
   assert.equal(send(['--release-role', 'queue-role-a'], { CLAUDE_CODE_SESSION_ID: 'queue-holder-1' }).status, 0);
 });
 
+test('--release-role --leave-queue gives up the role and leaves the unread rows queued for the next holder', async () => {
+  const { roleHolder } = await roles();
+  assert.equal(send(['--claim-role', 'leave-role-a'], { CLAUDE_CODE_SESSION_ID: 'leave-holder-1' }).status, 0);
+  for (const n of [1, 2, 3]) appendMessage({ to: 'role:leave-role-a', from: 'role-queue-sender', priority: 'now', text: `left for the next holder ${n}` });
+  // Plain release still refuses, and names the option as the second way out.
+  const plain = send(['--release-role', 'leave-role-a'], { CLAUDE_CODE_SESSION_ID: 'leave-holder-1' });
+  assert.equal(plain.status, 12, plain.stderr);
+  assert.match(plain.stderr, /--leave-queue/);
+  assert.match(plain.stderr, /--read --as leave-holder-1/);
+  await withDb((db) => assert.equal(roleHolder(db, 'leave-role-a').session_id, 'leave-holder-1'));
+
+  const left = send(['--release-role', 'leave-role-a', '--leave-queue'], { CLAUDE_CODE_SESSION_ID: 'leave-holder-1' });
+  assert.equal(left.status, 0, left.stderr);
+  assert.match(left.stderr, /3 unread row\(s\) stay queued for the next holder of role leave-role-a/);
+  await withDb((db) => assert.equal(roleHolder(db, 'leave-role-a'), null));
+  // Nothing was acked or discarded.
+  assert.equal(readUnacked('role:leave-role-a', {}).length, 3);
+  // The next claimant reads all of them.
+  assert.equal(send(['--claim-role', 'leave-role-a'], { CLAUDE_CODE_SESSION_ID: 'leave-holder-2' }).status, 0);
+  const read = send(['--read', '--as', 'leave-holder-2']);
+  assert.equal(read.status, 0, read.stderr);
+  for (const n of [1, 2, 3]) assert.match(read.stdout + read.stderr, new RegExp(`left for the next holder ${n}`));
+  assert.equal(readUnacked('role:leave-role-a', {}).length, 0);
+});
+
+test('--release-role --leave-queue still refuses another session\'s role, and a role with an empty queue says nothing about rows', async () => {
+  const { roleHolder } = await roles();
+  assert.equal(send(['--claim-role', 'leave-role-b'], { CLAUDE_CODE_SESSION_ID: 'leave-holder-3' }).status, 0);
+  appendMessage({ to: 'role:leave-role-b', from: 'role-queue-sender', priority: 'now', text: 'not yours to leave' });
+  const other = send(['--release-role', 'leave-role-b', '--leave-queue'], { CLAUDE_CODE_SESSION_ID: 'leave-intruder-1' });
+  assert.equal(other.status, 12, other.stderr);
+  assert.match(other.stderr, /not this one/);
+  await withDb((db) => assert.equal(roleHolder(db, 'leave-role-b').session_id, 'leave-holder-3'));
+  assert.equal(readUnacked('role:leave-role-b', {}).length, 1);
+  // Empty queue: the option is accepted and no row count is claimed.
+  assert.equal(send(['--read', '--as', 'leave-holder-3']).status, 0);
+  const empty = send(['--release-role', 'leave-role-b', '--leave-queue'], { CLAUDE_CODE_SESSION_ID: 'leave-holder-3' });
+  assert.equal(empty.status, 0, empty.stderr);
+  assert.doesNotMatch(empty.stderr, /stay queued/);
+});
+
+test('--leave-queue without --release-role is a usage error that changes nothing', async () => {
+  for (const args of [
+    ['--leave-queue'],
+    ['--claim-role', 'leave-role-c', '--leave-queue'],
+    ['--read', '--leave-queue'],
+    ['--who', '--leave-queue'],
+    ['--to', 'window:1', '--text', 'hi', '--leave-queue'],
+  ]) {
+    const r = send(args, { CLAUDE_CODE_SESSION_ID: 'leave-holder-4' });
+    assert.equal(r.status, 2, `${args.join(' ')}: ${r.stderr}`);
+    assert.match(r.stderr, /--leave-queue goes with --release-role/);
+  }
+  const { roleHolder } = await roles();
+  await withDb((db) => assert.equal(roleHolder(db, 'leave-role-c'), null));
+});
+
 test('an unknown window id lists same-repo seats and role holders to use instead', () => {
   beacon('sender-2', '/repo/proj', { windowId: 5, repo: 'proj' });
   beacon('sibling-1', '/repo/proj-wt', { windowId: 109, repo: 'proj' });

@@ -144,7 +144,7 @@ const usage = () => `Usage:
   agent-send.mjs --cancel --id <row-id> [--to <mailbox-key>]
   agent-send.mjs --status --id <row-id>
   agent-send.mjs --claim-role <name> [--take-over [--expect-holder <session-id>]] [--as <session-id>]
-  agent-send.mjs --release-role <name> [--as <session-id>]
+  agent-send.mjs --release-role <name> [--leave-queue] [--as <session-id>]
   agent-send.mjs --who [--json]
 
   --now         priority now (default when no mode is given: a bare send types and
@@ -255,7 +255,12 @@ const usage = () => `Usage:
                 Required with --take-over by a caller that read the holder itself
   --release-role  give up a role this session holds, e.g. a placeholder
                 claimed before the real one; mail to it then waits for the
-                next holder. Not held: exit 0. Held by another session: exit 12
+                next holder. Not held: exit 0. Held by another session: exit 12.
+                Refused (exit 12) while unread rows are queued for the role:
+                read them first (--read), or pass --leave-queue
+  --leave-queue with --release-role: give the role up and leave its unread rows
+                queued under role:<name> for the next holder (nothing is acked
+                or discarded); stderr says how many stay. Any other use: exit 2
   --who         list seats: window, session, cwd, repo, branch, roles, kitty
                 window title; a seat past the presence window whose process
                 and kitty window are still alive is listed as "idle <N>m";
@@ -314,7 +319,8 @@ const usage = () => `Usage:
         changed), or the session sent its LOKA-DONE marker and has finished
         (no resume proven)
     12  --release-role refused: another session holds the role, or the role
-        still holds unacked rows queued for it (nothing changed either way)
+        still holds unacked rows queued for it, and --leave-queue was not
+        given (nothing changed either way)
     13  --cancel found the row already delivered or already withdrawn (nothing written);
         --status: the row was withdrawn
     14  --cancel or --status found no row with that id (nothing written)
@@ -643,6 +649,7 @@ const main = (argv) => {
   let takeOver = false;
   let expectHolder = null;
   let releaseRoleName = null;
+  let leaveQueue = false;
   let who = false;
   let json = false;
   let noWait = false;
@@ -689,6 +696,7 @@ const main = (argv) => {
     else if (a === '--take-over') takeOver = true;
     else if (a === '--expect-holder') expectHolder = need('--expect-holder');
     else if (a === '--release-role') releaseRoleName = need('--release-role');
+    else if (a === '--leave-queue') leaveQueue = true;
     else if (a === '--who') who = true;
     else if (a === '--json') json = true;
     else if (a === '--help' || a === '-h') {
@@ -697,6 +705,7 @@ const main = (argv) => {
     } else die(`unknown argument: ${a} (try --help)`);
   }
   // A flag that silently did nothing would let a caller believe it was checked: refuse it where it cannot apply.
+  if (leaveQueue && releaseRoleName == null) die('--leave-queue goes with --release-role: it gives the role up and leaves its unread rows queued', 2);
   if (requireHolder && (statusQuery || read || cancel || who || claimRoleName != null || releaseRoleName != null || !String(to ?? '').startsWith('role:'))) {
     die('--require-holder only applies to --to role:<name> sends: it asks whether the role has a live holder', 2);
   }
@@ -752,12 +761,14 @@ const main = (argv) => {
     // that queue: only a holder can drain it, and after the release nobody
     // holds the role until someone claims it. Refuse like the other-holder
     // case below (exit 12, nothing changed) and name the way out.
+    let leftQueued = 0;
     const heldByCaller = withRolesDb((db) => roleHolder(db, releaseRoleName))?.session_id === String(sessionId);
     if (heldByCaller) {
       const pending = readUnackedByRoles([releaseRoleName]).length;
-      if (pending > 0) {
-        die(`--release-role refused: role ${releaseRoleName} still holds ${pending} unacked row(s) queued for it; it was not released. Read them first (agent-send --read --as ${sessionId}), then release`, 12);
+      if (pending > 0 && !leaveQueue) {
+        die(`--release-role refused: role ${releaseRoleName} still holds ${pending} unacked row(s) queued for it; it was not released. Read them first (agent-send --read --as ${sessionId}), then release; or release with --leave-queue to leave them queued for the next holder`, 12);
       }
+      leftQueued = pending;
     }
     const outcome = withRolesDb((db) => releaseRole(db, { role: releaseRoleName, sessionId }));
     if (outcome.holder) {
@@ -765,6 +776,7 @@ const main = (argv) => {
       die(`role ${releaseRoleName} is held by session ${h.session_id}${h.window_id ? ` (window ${h.window_id})` : ''}, not this one; it was not released`, 12);
     }
     process.stderr.write(`agent-send: ${outcome.released ? `${sessionId} released role ${releaseRoleName}` : `role ${releaseRoleName} was not held; nothing to release`}\n`);
+    if (outcome.released && leftQueued > 0) process.stderr.write(`agent-send: ${leftQueued} unread row(s) stay queued for the next holder of role ${releaseRoleName}\n`);
     process.exit(0);
   }
   if (claimRoleName != null) {
