@@ -130,7 +130,7 @@ agent-send.mjs --status --id <r>               # what became of a row: one stdou
 agent-send.mjs --cancel --id <r> [--to <key>] # withdraw one queued row; the id alone is enough, the row's own recipient is used, and a replaced id withdraws its live replacement (exit 13: already delivered or withdrawn, 14: no such row)
 agent-send.mjs --to role:<name> --text TEXT # address a seat role; it survives a seat change
 agent-send.mjs --claim-role <name> [--take-over [--expect-holder <session-id>]]  # hold a role; exit 11 if a live seat holds it
-agent-send.mjs --release-role <name>              # give up a role this session holds; exit 12 if another holds it
+agent-send.mjs --release-role <name> [--leave-queue]  # give up a role this session holds; exit 12 if another holds it, or unread rows are queued for it and --leave-queue is not given (it leaves them queued for the next holder)
 agent-send.mjs --who [--json]               # live seats: window, session, cwd, repo, branch, roles, title
 # A multi-line --text reaches a mailbox consumer whole; on the kitty fallback it becomes a --file note
 # under ~/.local/state/agent-switchboard/notes/. --file PATH (relative resolves against your cwd) is copied there too,
