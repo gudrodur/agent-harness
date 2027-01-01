@@ -194,6 +194,33 @@ test('an archived, idle session with no role, lease, mail or turn after the arch
   assert.match(r.err, new RegExp(SID));
 });
 
+// A window list over 64 KiB used to reach the shell cut off (lib/kitty-ls.mjs wrote it and
+// exited at once): the close refused with "the OpenCode or switchboard store cannot be read"
+// whatever the verdict was. The extra windows carry 6 KB titles, 300 KB in all.
+const bigMore = () => Array.from({ length: 50 }, (_, i) => ({ ...win(993200 + i, 1), title: `pad ${i} ${'t'.repeat(6000)}` }));
+
+test('a window list over 200 KB does not change the verdict: the finished window is closed', async () => {
+  await listing({ more: bigMore() });
+  assert.ok((await fs.stat(path.join(stateDir, 'ls.json'))).size > 200_000);
+  for (const script of [CLAUDE_TAB, OPENCODE_TAB]) {
+    await fs.rm(path.join(stateDir, 'closed'), { force: true });
+    const r = await closeFinished({}, TARGET, script);
+    assert.equal(r.code, 0, r.err);
+    assert.match(await fs.readFile(path.join(stateDir, 'closed'), 'utf8'), new RegExp(`id:${TARGET}`));
+    assert.match(r.err, new RegExp(`closed finished window ${TARGET}`));
+  }
+});
+
+test('a window list over 200 KB: a live seat is still refused with its own reason (24), not a store error', async () => {
+  setSession(SID, { time_archived: null });
+  await listing({ more: bigMore() });
+  const r = await closeFinished();
+  assert.equal(r.code, 24, r.err);
+  assert.match(r.err, /not archived/);
+  assert.doesNotMatch(r.err, /cannot be read/);
+  assert.equal(await exists('closed'), false);
+});
+
 test('both launchers run the route: opencode-tab.sh closes it too', async () => {
   await listing();
   const r = await closeFinished({}, TARGET, OPENCODE_TAB);

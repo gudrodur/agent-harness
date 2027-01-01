@@ -46,6 +46,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { isMainModule } from './cli-entry.mjs';
 import { nextDelay, sleepSync } from './backoff.mjs';
+import { exitAfterFlush } from './exit-flush.mjs';
 
 const KITTY_LS_TIMEOUT_MS = 5000;
 const envNum = (name, dflt, { min = 0 } = {}) => {
@@ -439,13 +440,17 @@ if (isMainModule(import.meta.url)) {
   }
   const to = opt('--to');
   const r = argv.includes('--probe') ? kittyProbe({ to }) : kittyList({ match: opt('--match'), fresh: argv.includes('--fresh'), to });
+  // The answer can pass 64 KiB (18 windows made 130 KB): it leaves through
+  // exitAfterFlush, never a bare process.exit() after the write. It returns
+  // before the exit happens, so the two branches are exclusive.
   if (r.ok) {
     process.stdout.write(`${JSON.stringify(r.data)}\n`);
-    process.exit(0);
+    exitAfterFlush(0);
+  } else {
+    const retryIn = Number.isFinite(r.retryAt) ? Math.max(0, r.retryAt - Date.now()) : 0;
+    const report = `${kittyDownMessage(r)}\nreason=${r.reason}\nretry_in_ms=${retryIn}\ndetail=${String(r.detail ?? '').replace(/\n/g, ' ')}\n`;
+    process.stderr.write(report);
+    process.stdout.write(report);
+    exitAfterFlush(r.reason === 'overloaded' || r.reason === 'timeout' ? 75 : 2);
   }
-  const retryIn = Number.isFinite(r.retryAt) ? Math.max(0, r.retryAt - Date.now()) : 0;
-  const report = `${kittyDownMessage(r)}\nreason=${r.reason}\nretry_in_ms=${retryIn}\ndetail=${String(r.detail ?? '').replace(/\n/g, ' ')}\n`;
-  process.stderr.write(report);
-  process.stdout.write(report);
-  process.exit(r.reason === 'overloaded' || r.reason === 'timeout' ? 75 : 2);
 }

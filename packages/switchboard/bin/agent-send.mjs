@@ -110,6 +110,7 @@ import { kittyLs, kittyKnownDown, flattenWindows } from '../lib/kitty-ls.mjs';
 import { isOpencodeSessionId, parsePromptStream } from '../lib/opencode-server.mjs';
 import { senderSessionIdFromEnv } from '../lib/session-id.mjs';
 import { nextDelay } from '../lib/backoff.mjs';
+import { exitAfterFlush } from '../lib/exit-flush.mjs';
 import { claimRole, describeReopen, roleHolder, SEAT_CLOSED, releaseRole, validateRoleName, withRolesDb } from '../lib/seat-roles.mjs';
 import { recordHandover } from '../lib/seat-handover.mjs';
 import { defaultStorePath, isStoreBusy } from '../lib/store.mjs';
@@ -122,12 +123,8 @@ const trace = (msg) => { if (verbose) process.stderr.write(msg); };
 // The final verdict: `terse` by default, `full` (the long form) under --verbose.
 const verdict = (terse, full = terse) => process.stderr.write(verbose ? full : terse);
 // A pipe takes stdout asynchronously, so process.exit() straight after a
-// large write drops what the pipe has not yet accepted (64 KiB cut). An empty
-// write's callback runs after every earlier write has been flushed.
-const exitAfterStdout = (code) => {
-  process.exitCode = code;
-  process.stdout.write('', () => process.exit(code));
-};
+// large write drops what the pipe has not yet accepted (64 KiB cut).
+const exitAfterStdout = exitAfterFlush;
 
 const die = (msg, code = 1) => {
   process.stderr.write(`agent-send: ${msg}\n`);

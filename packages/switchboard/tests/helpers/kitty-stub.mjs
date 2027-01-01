@@ -6,6 +6,7 @@
 //   slow:S    sleep S seconds, then serve it
 //   hang      never answer (the caller's timeout ends it)
 //   refused   exit 1 with a connection error
+//   bigerr    exit 1 with a 200000-byte first line on stderr
 //   nomatch   a `--match` read exits 1 with "No matching windows"
 //   badopt    a `--match` read exits 1 with an unknown-option error
 import fs from 'node:fs';
@@ -27,6 +28,7 @@ export const makeKittyStub = (dir, { windows = [{ id: 11, title: 'one', pid: 101
     'case "$m" in',
     '  hang) exec sleep 30 ;;',
     '  refused) echo "Error: Failed to connect to the kitty socket: Connection refused" >&2; exit 1 ;;',
+    '  bigerr) head -c 200000 /dev/zero | tr "\\0" x >&2; echo >&2; exit 1 ;;',
     'esac',
     'case " $* " in *" --match "*)',
     '  case "$m" in',
