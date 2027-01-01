@@ -394,3 +394,144 @@ test('19. a warning on node\'s stderr does not change what the shell reader sees
   const down = spawnSync('bash', ['-c', `. ${JSON.stringify(lib)}; win_record 11 fresh; echo "rc=$? reason=$KITTY_LS_REASON"`], { env, encoding: 'utf-8' });
   assert.equal(down.stdout.trim(), 'rc=2 reason=unreachable', down.stderr);
 });
+
+// --- a listing larger than a pipe ---------------------------------------------------
+//
+// A pipe takes 64 KiB at a time. The CLI used to write the answer and call
+// process.exit() at once, so a reader saw the first 65536 bytes and exit 0: a
+// real list of 130 KB arrived cut off. The readers below attach late and read in
+// small chunks, so the child always meets a full pipe.
+
+const bigWindows = (n = 60, pad = 4000) => Array.from({ length: n }, (_, i) => ({ id: 100 + i, title: `w${i}-${'x'.repeat(pad)}`, pid: 1000 + i }));
+
+const cliPiped = (args, env, { lateMs = 400 } = {}) => new Promise((resolve) => {
+  const child = spawn(process.execPath, [CLI, ...args], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const out = []; const err = [];
+  child.stdout.pause();
+  child.stderr.pause();
+  setTimeout(() => {
+    child.stdout.on('data', (d) => out.push(d));
+    child.stderr.on('data', (d) => err.push(d));
+    child.stdout.resume();
+    child.stderr.resume();
+  }, lateMs);
+  const guard = setTimeout(() => child.kill('SIGKILL'), 30_000);
+  child.on('close', (code) => {
+    clearTimeout(guard);
+    resolve({ code, out: Buffer.concat(out).toString('utf-8'), err: Buffer.concat(err).toString('utf-8') });
+  });
+});
+
+test('20. a listing over 200 KB reaches a slow pipe whole, and the exit code stays 0', async () => {
+  const fx = fixture({ windows: bigWindows() });
+  const r = await cliPiped(['--fresh'], fx.env());
+  assert.equal(r.code, 0, r.err);
+  assert.ok(fs.statSync(path.join(fx.stub.dir, 'ls.json')).size > 200_000, 'the fixture must exceed one pipe buffer several times over');
+  const parsed = JSON.parse(r.out);
+  assert.deepEqual(ids(parsed), bigWindows().map((w) => w.id));
+  assert.ok(r.out.length > 200_000, `got ${r.out.length} bytes`);
+});
+
+test('21. a failure report over 64 KB reaches both pipes whole, with its exit code', async () => {
+  const fx = fixture();
+  fx.stub.setMode('bigerr');
+  const r = await cliPiped(['--fresh'], fx.env());
+  assert.equal(r.code, 2);
+  for (const [name, text] of [['stdout', r.out], ['stderr', r.err]]) {
+    assert.match(text, /^reason=unreachable$/m, name);
+    const detail = /^detail=(x*)$/m.exec(text);
+    assert.ok(detail, `${name}: the detail line is whole and ends the report`);
+    assert.equal(detail[1].length, 200_000, name);
+  }
+});
+
+// --- the shell reader ---------------------------------------------------------------
+
+const KITTY_LS_SH = fileURLToPath(new URL('../lib/kitty-ls.sh', import.meta.url));
+const sh = (fx, body, extra = {}) => spawnSync('bash', ['-c', `. ${JSON.stringify(KITTY_LS_SH)}; ${body}`],
+  { env: fx.env({ PATH: `${fx.stub.dir}:${process.env.PATH}`, ...extra }), encoding: 'utf-8', timeout: 60_000 });
+
+// A `node` that answers for lib/kitty-ls.mjs with a canned body and exit code
+// (what a kitty-ls.mjs that wrote its answer and exited early used to send) and
+// runs every other program as node.
+const nodeAnswering = (fx, body, rc = 0) => {
+  const dir = path.join(fx.root, 'shim');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'answer'), body);
+  fs.writeFileSync(path.join(dir, 'node'), [
+    '#!/usr/bin/env bash',
+    `case "\${1:-}" in *kitty-ls.mjs) cat ${JSON.stringify(path.join(dir, 'answer'))}; exit ${rc} ;; esac`,
+    `exec ${JSON.stringify(process.execPath)} "$@"`,
+    '',
+  ].join('\n'), { mode: 0o755 });
+  return dir;
+};
+
+test('22. the shell reads a listing over 200 KB: every window is in the live map', () => {
+  const fx = fixture({ windows: bigWindows() });
+  const r = sh(fx, 'live_pid_map fresh; rc=$?; echo "rc=$rc rows=$(printf \'%s\\n\' "$LIVE_MAP" | grep -c .) last=$(live_pid_of 159)"');
+  assert.equal(r.stdout.trim(), 'rc=0 rows=60 last=1059', r.stderr);
+});
+
+const CUT = JSON.stringify([{ id: 1, tabs: [{ id: 1, windows: bigWindows(20, 100) }] }]).slice(0, 2500);
+for (const [label, body] of [
+  ['a listing cut off mid-string', CUT],
+  ['an empty answer', ''],
+  ['an error object', '{"error":"no"}\n'],
+  ['null', 'null\n'],
+  ['a string', '"[]"\n'],
+  ['two arrays in a row', '[][]\n'],
+  ['an array and then text', '[] trailing\n'],
+]) {
+  test(`23. ${label} from the node reader: rc 2, bad-output, no output kept, and the live map returns 2`, () => {
+    const fx = fixture();
+    const shim = nodeAnswering(fx, body);
+    const r = sh(fx, '_kitty_ls --fresh; echo "rc=$KITTY_LS_RC reason=$KITTY_LS_REASON out=${#KITTY_LS_OUT}"; live_pid_map fresh; echo "map=$? rows=$(printf \'%s\' "$LIVE_MAP" | wc -c)"',
+      { PATH: `${shim}:${fx.stub.dir}:${process.env.PATH}` });
+    assert.equal(r.stdout.trim(), 'rc=2 reason=bad-output out=0\nmap=2 rows=0', r.stderr);
+  });
+}
+
+test('24. the same answers on the direct path (no node) are refused alike', () => {
+  const fx = fixture();
+  for (const body of [CUT, '', '{"error":"no"}', 'null', '[][]', '[] trailing']) {
+    fs.writeFileSync(path.join(fx.stub.dir, 'ls.json'), body);
+    const r = sh(fx, '_KITTY_LS_MJS=/nonexistent; _kitty_ls --fresh; echo "rc=$KITTY_LS_RC reason=$KITTY_LS_REASON out=${#KITTY_LS_OUT}"; live_pid_map fresh; echo "map=$?"');
+    assert.equal(r.stdout.trim(), 'rc=2 reason=bad-output out=0\nmap=2', `${JSON.stringify(body.slice(0, 20))}: ${r.stderr}`);
+  }
+});
+
+test('25. a valid array is an answer whatever its size: [] is empty, not bad', () => {
+  const fx = fixture();
+  for (const nodeless of ['', '_KITTY_LS_MJS=/nonexistent; ']) {
+    fs.writeFileSync(path.join(fx.stub.dir, 'ls.json'), '[]');
+    const r = sh(fx, `${nodeless}_kitty_ls --fresh; echo "rc=$KITTY_LS_RC out=$KITTY_LS_OUT"; live_pid_map fresh; echo "map=$? rows=$(printf '%s' "$LIVE_MAP" | wc -c)"`);
+    assert.equal(r.stdout.trim(), 'rc=0 out=[]\nmap=0 rows=0', r.stderr);
+  }
+});
+
+test('26. a narrow read of a window that is gone is still [] (gone), not bad output', () => {
+  const fx = fixture();
+  fx.stub.setMode('nomatch');
+  const r = sh(fx, 'win_record 99 fresh; echo "rc=$? reason=$KITTY_LS_REASON out=$KITTY_LS_OUT"');
+  assert.equal(r.stdout.trim(), 'rc=1 reason= out=[]', r.stderr);
+});
+
+test('27. a probe still takes any answer: kitty answered', () => {
+  const fx = fixture();
+  const shim = nodeAnswering(fx, 'not json at all');
+  const r = sh(fx, 'kitty_up; echo "up=$?"', { PATH: `${shim}:${fx.stub.dir}:${process.env.PATH}` });
+  assert.equal(r.stdout.trim(), 'up=0', r.stderr);
+  fs.writeFileSync(path.join(fx.stub.dir, 'ls.json'), 'not json at all');
+  const direct = sh(fx, '_KITTY_LS_MJS=/nonexistent; kitty_up; echo "up=$?"');
+  assert.equal(direct.stdout.trim(), 'up=0', direct.stderr);
+});
+
+test('28. a jq failure while building the live map is never success', () => {
+  const fx = fixture();
+  // An array, so the answer check passes, but no OS window carries tabs.
+  const shim = nodeAnswering(fx, '[{"id":1}]\n');
+  const r = sh(fx, 'live_pid_map fresh; echo "map=$? rc=$KITTY_LS_RC reason=$KITTY_LS_REASON rows=$(printf \'%s\' "$LIVE_MAP" | wc -c)"',
+    { PATH: `${shim}:${fx.stub.dir}:${process.env.PATH}` });
+  assert.equal(r.stdout.trim(), 'map=2 rc=2 reason=bad-output rows=0', r.stderr);
+});

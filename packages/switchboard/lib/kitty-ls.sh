@@ -33,22 +33,31 @@ _KITTY_LS_SH_LOADED=1
 _KITTY_LS_MJS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/kitty-ls.mjs"
 
 KITTY_LS_OUT=""; KITTY_LS_RC=0; KITTY_LS_REASON=""; KITTY_LS_RETRY_MS=0; KITTY_LS_MSG=""; KITTY_LS_DETAIL=""
+# Is $1 exactly one JSON value, and an array? A cut-off listing, trailing text,
+# two values in a row, an empty answer and a non-array all fail. `[]` passes.
+_kitty_ls_is_array() {
+  printf '%s' "$1" | jq -s -e 'length == 1 and (.[0] | type) == "array"' >/dev/null 2>&1
+}
 # One read: _kitty_ls [--match id:N] [--fresh] [--probe]. Sets KITTY_LS_OUT
 # (the JSON on success), KITTY_LS_RC (0 answered, 2 not, 75 backing off) and,
 # on failure, KITTY_LS_REASON, KITTY_LS_RETRY_MS, KITTY_LS_MSG, KITTY_LS_DETAIL.
+# On either path, an answer that is not a complete JSON array is no answer:
+# rc 2, reason bad-output, KITTY_LS_OUT empty. A probe takes any answer (kitty
+# is up), as before.
 _kitty_ls() {
-  local out rc=0
+  local out rc=0 probe=0
+  case " $* " in *" --probe "*) probe=1 ;; esac
   KITTY_LS_REASON=""; KITTY_LS_RETRY_MS=0; KITTY_LS_MSG=""; KITTY_LS_DETAIL=""
   if command -v node >/dev/null 2>&1 && [ -f "$_KITTY_LS_MJS" ]; then
     # stdout alone: the JSON, or the failure lines (the CLI writes them on
     # both streams). A node warning on stderr must not reach the parse.
     out=$(AGENT_MAILBOX_KITTY=kitty node "$_KITTY_LS_MJS" "$@" 2>/dev/null) || rc=$?
+    if [ "$rc" = 0 ] && [ "$probe" = 0 ] && ! _kitty_ls_is_array "$out"; then
+      out=$'kitty answered with something that is not a complete JSON array\nreason=bad-output'; rc=2
+    fi
   elif out=$(kitty @ ls 2>&1); then
-    if ! printf '%s' "$out" | jq -e 'type == "array"' >/dev/null 2>&1; then
-      case " $* " in
-        *" --probe "*) ;;  # any answer means kitty is up
-        *) out=$'kitty @ ls returned something that is not a JSON array\nreason=bad-output'; rc=2 ;;
-      esac
+    if [ "$probe" = 0 ] && ! _kitty_ls_is_array "$out"; then
+      out=$'kitty @ ls returned something that is not a JSON array\nreason=bad-output'; rc=2
     fi
   else
     out="kitty remote control is not answering"$'\n'"reason=unreachable"$'\n'"detail=${out%%$'\n'*}"; rc=2
@@ -131,13 +140,21 @@ kitty_ls_full() { # $1 = "fresh" to refuse a cached answer
   [ "$KITTY_LS_RC" = 0 ] || return 2
 }
 # LIVE_MAP: `<window id> <pid>` per line for every live window, from one full
-# read; 2 when kitty did not answer. live_pid_of <id> prints that window's pid
-# from it, or returns 1 when the id is not in it.
+# read; 2 when kitty did not answer or its listing could not be read (a jq
+# failure is never an empty map: callers prune rows and release claims on what
+# is absent from it). live_pid_of <id> prints that window's pid from it, or
+# returns 1 when the id is not in it.
 LIVE_MAP=""
 live_pid_map() { # $1 = "fresh" to refuse a cached answer
+  local map
   LIVE_MAP=""
   kitty_ls_full "$@" || return 2
-  LIVE_MAP=$(printf '%s' "$KITTY_LS_OUT" | jq -r '.[].tabs[].windows[] | "\(.id) \(.pid // "")"' 2>/dev/null) || LIVE_MAP=""
+  if ! map=$(printf '%s' "$KITTY_LS_OUT" | jq -r '.[].tabs[].windows[] | "\(.id) \(.pid // "")"' 2>/dev/null); then
+    KITTY_LS_OUT=""; KITTY_LS_RC=2; KITTY_LS_REASON=bad-output; KITTY_LS_RETRY_MS=0
+    KITTY_LS_MSG="kitty's window list could not be read"; KITTY_LS_DETAIL=""
+    return 2
+  fi
+  LIVE_MAP=$map
 }
 live_pid_of() { # $1 = window id
   printf '%s\n' "$LIVE_MAP" | awk -v id="$1" '$1 == id { print $2; found = 1; exit } END { exit !found }'
