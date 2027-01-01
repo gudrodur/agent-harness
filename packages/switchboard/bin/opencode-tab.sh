@@ -10,8 +10,9 @@
 #                    read by the caller from its tunable — this launcher holds no literal)
 #                   [--seat-name "<name>"] [--slot-override "<reason>"]
 #                   [--server URL] [--no-probe]
-#   opencode-tab.sh --list | --close <window-id>     (lib/tab-ledger.sh, shared with claude-tab.sh;
-#                                                     --close also drops that window's beacon)
+#   opencode-tab.sh --list | --close <window-id> [--after-loka]
+#                   (lib/tab-ledger.sh, shared with claude-tab.sh; --close also drops that
+#                    window's beacon)
 #   opencode-tab.sh --help | -h
 #
 # Options beyond the required ones:
@@ -50,6 +51,26 @@
 #                  given. --title keeps naming the kitty tab, and nothing else.
 #                  A rename the server refuses is reported on stderr with the
 #                  session id and never fails a launch that is already proven.
+#
+#   --close ID     close window ID only if this launcher (or claude-tab.sh) recorded it.
+#                  A window no launcher recorded is refused and the refusal names
+#                  --after-loka.
+#   --close ID --after-loka
+#                  close window ID, which no launcher recorded, once its seat is shown
+#                  to be finished. For a window that runs an OpenCode client: the window
+#                  hosts exactly ONE session, read from the client's own process
+#                  arguments, and that session is archived, has no turn running, holds no
+#                  seat role and no resource lease, and has no mail or turn newer than
+#                  the archive. The session now in the window is judged, never a
+#                  remembered one, and the window is read again immediately before the
+#                  close: a reused id refuses. A window that runs a Claude Code seat is
+#                  judged as claude-tab.sh does (its LOKA-DONE marker). Refuses the
+#                  caller's own window (22), a seat with a turn running (23), a window
+#                  that runs neither client, an unarchived or unproven session, a role,
+#                  or later activity (24, naming which), and a lease or queue place (25).
+#                  A store or kitty that cannot be read refuses (1, 2): could not check
+#                  is never a pass. AGENT_CLOSE_OPENCODE_FINISHED=off switches the
+#                  OpenCode half off (unset or "on": enabled; any other value refuses).
 #
 # Exit codes, the same table as claude-tab.sh:
 #   0  launched AND proven: a new opencode session in --cwd on --model, a
@@ -167,7 +188,12 @@ case "${1:-}" in
     # closed by hand needs no beacon release: the plugin records its pid on
     # the beacon and readers skip a dead one (lib/presence.mjs). Its brief claim is released by tab_ledger_close, on --close
     # or on the --list prune that finds it gone.
-    ( tab_ledger_close "${2:-}" ) || exit $?
+    case "${3:-}" in
+      "") ( CLOSE_HINT=$'\n        If its seat finished and its OpenCode session is archived, close it with --close <id> --after-loka.' tab_ledger_close "${2:-}" ) || exit $? ;;
+      --after-loka) [ $# -le 3 ] || die "--close <id> --after-loka takes no further argument, got: $4"
+                    ( tab_ledger_close_finished "${2:-}" ) || exit $? ;;
+      *) die "--close takes a window id and optionally --after-loka, got: $3" ;;
+    esac
     node --input-type=module -e '
       const { readAllPresence, releasePresence } = await import(process.argv[1]);
       const w = Number(process.argv[2]);

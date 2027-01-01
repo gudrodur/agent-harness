@@ -19,7 +19,7 @@ const PKG = path.resolve(fileURLToPath(import.meta.url), '..', '..');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'entry-paths-'));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
-const SCRIPTS = ['bin/seat-finished.mjs', 'hooks/copilot/presence.mjs'];
+const SCRIPTS = ['bin/seat-finished.mjs', 'bin/opencode-seat-finished.mjs', 'hooks/copilot/presence.mjs'];
 
 // One path per form, each isolating a single property:
 //   symlinked file       a symlink to the script, no space
@@ -55,6 +55,12 @@ for (const [label, make] of Object.entries(FORMS)) {
     const r = run(make('bin/seat-finished.mjs'));
     assert.equal(r.status, 2, r.stderr);
     assert.match(r.stderr, /usage: seat-finished\.mjs/);
+  });
+
+  test(`bin/opencode-seat-finished.mjs runs as main through ${label}`, () => {
+    const r = run(make('bin/opencode-seat-finished.mjs'));
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, /usage: opencode-seat-finished\.mjs/);
   });
 
   test(`hooks/copilot/presence.mjs runs as main through ${label}`, () => {

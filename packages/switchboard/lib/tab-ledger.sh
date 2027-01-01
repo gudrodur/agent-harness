@@ -17,7 +17,10 @@
 #   tab_ledger_close <id>                        --close: close only a window this ledger
 #                                                recorded, refusing a stranger or a reused id
 #   tab_ledger_close_finished <id>               --close --after-loka: close a window this ledger never
-#                                                launched, once its seat sent its LOKA-DONE marker and is idle
+#                                                launched, once its seat is shown to be finished and idle:
+#                                                its LOKA-DONE marker for a Claude Code seat, the archive
+#                                                of the one session it hosts for an OpenCode seat
+#                                                (AGENT_CLOSE_OPENCODE_FINISHED=off switches that half off)
 #   tab_ledger_retire <id> <taker-session>       --retire: close the window a takeover displaced,
 #                                                on the strength of a handover row (below)
 #   tab_ledger_slot_holders                      the one-slot gate: print the live rows of
@@ -34,6 +37,12 @@
 #                                                that kitty no longer lists it; 1 when it still does
 #   tab_ledger_add_row <id> <pid> <title> <cwd> <brief-ref>
 #                                                record a launched window and claim its brief
+#
+# A row names no kitty instance, so "gone" means "absent from the instance this
+# call talks to" (KITTY_LISTEN_ON): a --list or a --close of a gone id aimed at a
+# second kitty instance prunes the rows of windows that live in the first. Such a
+# window is no longer closable with a plain --close; --close <id> --after-loka needs
+# no row and closes it on proof that its seat finished.
 #
 # A row's pid is `?` when the window was launched but kitty did not answer the
 # pid read. Such a row holds the slot while its id is live, --list records the
@@ -335,20 +344,100 @@ tab_ledger_retire() {
   return 0
 }
 
+# The OpenCode half of tab_ledger_close_finished: the window runs no Claude Code session.
+# Every refusal names its condition and closes nothing; the header above
+# tab_ledger_close_finished lists them.
+_tab_ledger_close_opencode_finished() {
+  local id="$1" verdict why rc sid reason created0 pid0 line pid1 created1 verdict2 sid2
+  local db="${OPENCODE_TAB_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db}"
+  case "${AGENT_CLOSE_OPENCODE_FINISHED:-on}" in
+    on) ;;
+    off) die "window $id runs no Claude Code session, and closing a window on an archived OpenCode session is switched off (AGENT_CLOSE_OPENCODE_FINISHED=off). Refusing." 24 ;;
+    *) die "window $id runs no Claude Code session; AGENT_CLOSE_OPENCODE_FINISHED='${AGENT_CLOSE_OPENCODE_FINISHED}' is neither on nor off, so an OpenCode window is not closed. Refusing." 24 ;;
+  esac
+  pid0="$NOW_PID"; created0="$WREC_CREATED"
+  kitty_ls_full fresh || die "kitty remote control did not answer for window $id (${KITTY_LS_MSG:-no answer}) — nothing closed" 2
+  rc=0
+  verdict=$(printf '%s' "$KITTY_LS_OUT" | node "$TAB_LEDGER_BIN/opencode-seat-finished.mjs" check --window "$id" --db "$db" --proc-dir "${TAB_STATE_PROC_DIR:-/proc}") || rc=$?
+  if [ "$rc" != 0 ]; then
+    why=$(printf '%s' "$verdict" | jq -r '.why // empty' 2>/dev/null)
+    die "window $id: the OpenCode or switchboard store cannot be read${why:+ ($why)} — nothing closed"
+  fi
+  sid=$(printf '%s' "$verdict" | jq -r '.session // empty')
+  if [ "$(printf '%s' "$verdict" | jq -r .finished)" != true ]; then
+    reason=$(printf '%s' "$verdict" | jq -r '.reason // "unknown"')
+    why=$(printf '%s' "$verdict" | jq -r '.why // empty')
+    case "$reason" in
+      no-client) die "window $id runs no Claude Code session and no OpenCode session, so nothing shows that its seat finished. Refusing." 24 ;;
+      session-unproven) die "window $id is not shown to host exactly one OpenCode session${why:+ ($why)}, so nothing shows that its seat finished. Refusing." 24 ;;
+      not-archived) die "window $id (OpenCode session ${sid:-?}) is not archived, so its seat is live. Archive the session first. Refusing." 24 ;;
+      busy) die "window $id (OpenCode session $sid) is not finished: a turn is running. Retry when it is idle. Refusing." 23 ;;
+      holds-role) die "window $id (OpenCode session $sid) holds a seat role; role mail would go to a dead window. Hand the role over first. Refusing." 24 ;;
+      holds-lease) die "window $id (OpenCode session $sid) holds or waits for a resource lease (a device or a runner lane); it would stay held or queued by a dead session until its TTL ran out. Release it first. Refusing." 25 ;;
+      later-mail) die "window $id (OpenCode session $sid) has mail to or from it newer than its archive, so it is working again. Refusing." 24 ;;
+      later-turn) die "window $id (OpenCode session $sid) has a turn newer than its archive, so it is working again. Refusing." 24 ;;
+      newer-session) die "window $id (OpenCode session $sid) could now show a newer live session no other window claims ($(printf '%s' "$verdict" | jq -r '.newer | join(" ")')); it may have been started inside this window. Refusing." 24 ;;
+      *) die "window $id (OpenCode session ${sid:-?}) is not shown to be finished ($reason). Refusing." 24 ;;
+    esac
+  fi
+  _tab_ledger_require_idle "$id" "the archived OpenCode session still has a turn running"
+
+  # The id is only a number: read the window again, now, and close it only if it is still the
+  # process that was checked, on the same session, and still finished. Only one jq and one node
+  # run over this listing sit between that read and the close-window call.
+  kitty_ls_full fresh || die "kitty remote control stopped answering before window $id was closed (${KITTY_LS_MSG:-no answer}) — nothing closed" 2
+  line=$(printf '%s' "$KITTY_LS_OUT" | jq -r --argjson id "$id" \
+    'first(.[].tabs[].windows[] | select(.id == $id)) | "\(.pid // "")\u001f\(.created_at // "")"' 2>/dev/null) || line=""
+  if [ -z "$line" ]; then
+    _tab_ledger_release_gone "$id"
+    note "window $id was already gone — nothing to close (claims released)"
+    return 0
+  fi
+  IFS=$'\x1f' read -r pid1 created1 <<<"$line"
+  { [ -n "$pid1" ] && [ "$pid1" = "$pid0" ] && [ "$created1" = "$created0" ]; } \
+    || die "window $id changed between the check and the close (process ${pid0:-?} became ${pid1:-?}): the id was reused. Refusing; nothing closed." 24
+  rc=0
+  verdict2=$(printf '%s' "$KITTY_LS_OUT" | node "$TAB_LEDGER_BIN/opencode-seat-finished.mjs" check --window "$id" --db "$db" --proc-dir "${TAB_STATE_PROC_DIR:-/proc}") || rc=$?
+  [ "$rc" = 0 ] || die "window $id: the stores could not be read again before the close — nothing closed"
+  sid2=$(printf '%s' "$verdict2" | jq -r '.session // empty')
+  { [ "$(printf '%s' "$verdict2" | jq -r .finished)" = true ] && [ "$sid2" = "$sid" ]; } \
+    || die "window $id changed between the check and the close (its session is no longer the archived $sid). Refusing; nothing closed." 24
+  _tab_ledger_close_window "$id" "closed finished window $id (OpenCode session $sid is archived and idle)"
+  return 0
+}
+
 # --close <id> --after-loka. Closes a window THIS ledger never launched, on the
-# evidence that its seat finished: the session in the window sent the structured
-# marker "LOKA-DONE <session-id>" after it started, holds no role, has no mail
-# or prompt newer than the marker (bin/seat-finished.mjs), and is idle now. The
-# marker's sender is self-asserted (CLAUDE_CODE_SESSION_ID), so it can be forged
-# by a process that knows the id; the other guards bound that. Exit codes
+# evidence that its seat finished. The evidence depends on what runs in the window:
+#
+#   a Claude Code seat   the session sent the structured marker "LOKA-DONE
+#       <session-id>" after it started, holds no role, has no mail or prompt newer
+#       than the marker (bin/seat-finished.mjs), and is idle now. The marker's
+#       sender is self-asserted (CLAUDE_CODE_SESSION_ID), so it can be forged by a
+#       process that knows the id; the other guards bound that.
+#   an OpenCode seat     the window hosts exactly one session (lib/opencode-client-session.mjs),
+#       that session is ARCHIVED (session_v2.time_archived, the owner's own record),
+#       no turn runs, it holds no seat role and no resource lease, and no mail or
+#       turn is newer than the archive (bin/opencode-seat-finished.mjs). The route is
+#       behind AGENT_CLOSE_OPENCODE_FINISHED (unset or "on": enabled; "off": refuses,
+#       exit 24; any other value refuses too). The session judged is the one in the
+#       window NOW, read from a fresh listing, never a remembered one; a session
+#       started inside the client after the archive shows up as a live one no other
+#       window claims, and refuses.
+#
+# Immediately before the close the window is read again: a pid or creation time
+# that differs from the checked one (the id was reused), a session that differs,
+# or a kitty that does not answer refuses and closes nothing. Exit codes
 # (docs/exit-codes.md):
 #   22  the id is the caller's own window
 #   23  the seat is not idle (busy, or its state cannot be proven)
-#   24  no finished proof: no Claude Code session in the window, no marker since
-#       it started, it holds a seat role, or it shows activity after the marker
+#   24  no finished proof: no Claude Code or OpenCode session in the window, no
+#       marker since it started, an OpenCode session not archived or not shown to
+#       be the only one, it holds a seat role, it shows activity after the marker or
+#       the archive, or the window changed between the check and the close
 #   25  the session holds a live resource lease, or waits in a resource queue
-# 1 is a usage or store error and 2 is no kitty remote control. A window that is
-# already gone is not a refusal: its claims are released and the exit is 0.
+# 1 is a usage or store error (a store that cannot be read is never a pass) and 2
+# is no kitty remote control. A window that is already gone is not a refusal: its
+# claims are released and the exit is 0.
 tab_ledger_close_finished() {
   local id="${1:-}" bin verdict rec sid started
   bin="$(cd "$(dirname "${BASH_SOURCE[0]}")/../bin" && pwd)"
@@ -362,8 +451,7 @@ tab_ledger_close_finished() {
     return 0
   fi
   . "$bin/../lib/claude-session.sh"
-  rec=$(claude_session_json "$id" "$LS") \
-    || die "window $id runs no Claude Code session, so nothing shows that its seat finished. Refusing." 24
+  rec=$(claude_session_json "$id" "$LS") || { _tab_ledger_close_opencode_finished "$id"; return $?; }
   sid=$(printf '%s' "$rec" | jq -r '.sessionId // empty')
   started=$(printf '%s' "$rec" | jq -r '.startedAt // empty')
   case "$started" in ""|*[!0-9]*) die "window $id's session record has no startedAt, so no marker can be dated against it. Refusing." 24 ;; esac
