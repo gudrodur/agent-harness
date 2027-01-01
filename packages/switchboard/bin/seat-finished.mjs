@@ -69,6 +69,19 @@ const promptAfter = (transcript, afterMs) => {
   return false;
 };
 
+// True when a message row from or to the session is newer than `afterMs`: the
+// session is working again. A withdrawn row and a role-store event (a takeover
+// notice is bookkeeping) do not count; `exceptId` is the row being judged against
+// (the marker itself). Shared by the LOKA-DONE close and the archived OpenCode
+// session close (bin/opencode-seat-finished.mjs), so one reading of "mail after".
+export const laterMail = (db, { sessionId, afterMs, exceptId = null }) => {
+  const suffix = `__${sanitizeSessionId(sessionId)}`;
+  const withdrawn = new Set(db.all("SELECT msg_id FROM mailbox_rows WHERE kind = 'withdraw'").map((r) => r.msg_id));
+  return messages(db, new Date(Number(afterMs)).toISOString()).some((m) =>
+    m.id !== exceptId && !withdrawn.has(m.id) && m.roleEvent !== true && Date.parse(m.ts) > Number(afterMs)
+    && (String(m.from ?? '').endsWith(suffix) || m.recipientKey.endsWith(suffix)));
+};
+
 export const finishedVerdict = (db, { sessionId, sinceMs = 0, transcript = null }) => {
   const sid = sanitizeSessionId(sessionId);
   const suffix = `__${sid}`;
@@ -90,9 +103,7 @@ export const finishedVerdict = (db, { sessionId, sinceMs = 0, transcript = null 
   if (heldBy(db, { sessionId }).length || waitingFor(db, { sessionId }).length) return { finished: false, reason: 'holds-lease' };
   // Role-store events (a takeover notice, say) are delivered like mail but are
   // bookkeeping: they do not make the finished seat "working again".
-  const later = rows.some((m) => m.id !== marker.id && !withdrawn.has(m.id) && m.roleEvent !== true && Date.parse(m.ts) > markerMs
-    && (String(m.from ?? '').endsWith(suffix) || m.recipientKey.endsWith(suffix)));
-  if (later) return { finished: false, reason: 'later-mail' };
+  if (laterMail(db, { sessionId, afterMs: markerMs, exceptId: marker.id })) return { finished: false, reason: 'later-mail' };
   if (!transcript) return { finished: false, reason: 'no-transcript' };
   try {
     if (promptAfter(transcript, markerMs)) return { finished: false, reason: 'later-turn' };

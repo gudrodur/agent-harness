@@ -64,6 +64,18 @@
 #                marker, a role claimed after it or later activity (24, naming
 #                which). Plain --close still refuses a window this script did not
 #                launch.
+#                A window that runs an OpenCode client is judged on its session
+#                instead of a marker: the window hosts exactly one session (read
+#                from the client's process arguments), that session is archived,
+#                has no turn running, holds no seat role and no resource lease,
+#                and has no mail or turn newer than the archive. The session now
+#                in the window is judged, never a remembered one, and the window
+#                is read again immediately before the close (a reused id refuses,
+#                exit 24). A session or store that cannot be read refuses (1),
+#                kitty that does not answer refuses (2).
+#                AGENT_CLOSE_OPENCODE_FINISHED=off switches the OpenCode half off
+#                (unset or "on": enabled; any other value refuses).
+#                opencode-tab.sh --close <id> --after-loka is the same route.
 #   --retire ID  close window ID, which this script did not launch, only for the
 #                session that took its role over: a handover row written by
 #                `agent-send --claim-role ... --take-over` must name ID and the
@@ -110,7 +122,10 @@
 #   23  the seat is not idle (busy, or its state cannot be proven)
 #   24  no finished proof: no session, no LOKA-DONE marker, a role claimed AFTER
 #       the marker, or activity after the marker (a role held when the marker was
-#       sent is ended by it, not a refusal)
+#       sent is ended by it, not a refusal); for an OpenCode window: a session that
+#       is not archived or not the only one the window shows, a role, mail or a
+#       turn after the archive, or a window that changed between the check and
+#       the close
 #   25  the session holds a live resource lease, or waits in a resource queue
 # HELP-END
 #
@@ -151,7 +166,7 @@ case "${1:-}" in
   --list) tab_ledger_list; exit $? ;;
   --close)
     case "${3:-}" in
-      "") CLOSE_HINT=$'\n        If its seat finished /loka and sent its LOKA-DONE marker, close it with --close <id> --after-loka.' tab_ledger_close "${2:-}"; exit $? ;;
+      "") CLOSE_HINT=$'\n        If its seat finished /loka and sent its LOKA-DONE marker, or it is an OpenCode seat whose session is archived, close it with --close <id> --after-loka.' tab_ledger_close "${2:-}"; exit $? ;;
       --after-loka) [ $# -le 3 ] || die "--close <id> --after-loka takes no further argument, got: $4"
                     tab_ledger_close_finished "${2:-}"; exit $? ;;
       *) die "--close takes a window id and optionally --after-loka, got: $3" ;;

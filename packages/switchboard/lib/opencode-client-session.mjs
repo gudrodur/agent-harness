@@ -161,7 +161,7 @@ export const startMsOf = (pid, { procDir = '/proc' } = {}) => {
 // then answers the store's state. Without it the read threw "database is
 // locked" at once, and a caller that read a throw as the tab's state reported a
 // change that never happened.
-const openDb = (file) => {
+export const openOpencodeDb = (file) => {
   const busyMs = busyTimeoutMs();
   if (isBun) {
     const { Database } = require('bun:sqlite');
@@ -256,7 +256,7 @@ export const resolveWindowSession = (win, { dbPath, procDir = '/proc' } = {}) =>
   let db;
   try {
     if (!dbPath || !fs.existsSync(dbPath)) return unreadableStore(`the OpenCode store ${dbPath ? `(${dbPath}) ` : ''}cannot be read`);
-    db = openDb(dbPath);
+    db = openOpencodeDb(dbPath);
   } catch {
     return unreadableStore(`the OpenCode store (${dbPath}) cannot be read`);
   }
@@ -298,7 +298,7 @@ export const sessionsOpenedWith = (prompt, { dbPath = defaultOpencodeDb(), start
   const want = promptKey(prompt);
   if (want.length < MIN_PROMPT_CHARS) return [];
   let db;
-  try { db = openDb(dbPath); } catch { return null; }
+  try { db = openOpencodeDb(dbPath); } catch { return null; }
   try { return promptRows(db, want, { startMs, cwd }); } finally {
     try { db.close(); } catch { /* already gone */ }
   }
