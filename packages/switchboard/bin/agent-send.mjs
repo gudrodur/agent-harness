@@ -875,14 +875,37 @@ const main = (argv) => {
         text: `role ${claimRoleName} was taken over by window ${wid ?? '(unknown)'} (session ${sessionId}); mail addressed to role:${claimRoleName} no longer reaches you`,
       });
     }
-    // A claim made here, outside a prompt tick, records the claimer's own
-    // beacon too: without one, liveRoleHolder reads the claimed role as
+    // A claim made here, outside a prompt tick, refreshes the claimed session's
+    // beacon too: without a fresh one, liveRoleHolder reads the claimed role as
     // holderless (and mail to it queues for a "next claimant" who already
-    // claimed it) until the claimer's next self-tick. Presence is advisory,
-    // so a failed beacon never unclaims the role.
+    // claimed it) until the session's next self-tick. Presence is advisory, so
+    // a failed beacon never unclaims the role.
+    //
+    // A claim never changes where a session says it lives. The caller is the
+    // session only when the session id is its own (`--as` may name another
+    // session, e.g. a relay running this for a seat on another machine), so
+    // the caller's cwd and window id belong to the session in that case alone:
+    //   - a session with a row: the freshest row is refreshed under its own
+    //     cwd, branch and (unless the claimer is the session itself) window;
+    //   - a session with no row, claimed for itself: a row at the caller's cwd
+    //     and window;
+    //   - a session with no row, claimed for another: none. The caller cannot
+    //     know that session's folder, and a row at the caller's folder would
+    //     move it out of its home; its own first tick writes the true one.
     try {
-      const win = wid != null && wid !== '' ? Number(wid) : null;
-      recordPresence({ cwd: process.cwd(), sessionId, mailbox: true, windowId: Number.isFinite(win) ? win : null });
+      const self = sessionId === senderSessionIdFromEnv();
+      const win = self && wid != null && wid !== '' ? Number(wid) : null;
+      const windowId = Number.isFinite(win) ? win : null;
+      const rows = readPresenceBeacons({ includeStale: true })
+        .filter((b) => b.sessionId === sessionId && b.state !== 'dead')
+        .sort((a, b) => String(b.lastTick).localeCompare(String(a.lastTick)));
+      if (rows.length > 0) {
+        recordPresence({ cwd: rows[0].cwd, branch: rows[0].branch ?? null, sessionId, mailbox: true, windowId });
+      } else if (self) {
+        recordPresence({ cwd: process.cwd(), sessionId, mailbox: true, windowId });
+      } else {
+        process.stderr.write(`agent-send: no presence row for ${sessionId}; the role reads as held once that session's own tick records one\n`);
+      }
     } catch {
       // Best-effort — the claim itself already landed.
     }

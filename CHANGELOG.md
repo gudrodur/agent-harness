@@ -25,6 +25,8 @@ All notable changes to the agent-harness workspace are documented here. The form
 
 ### Fixed
 
+- `packages/switchboard`:
+  - `agent-send --claim-role` no longer moves the claimed session's presence row. Since #158 the claim wrote a beacon at the caller's cwd and window id, but with `--as` the caller is not always the session (a relay runs `agent-send` for a seat on another machine, from its own folder), so the session gained a second row outside its home and a reader that requires every row of a session to sit under its host's home refused the session. The claim now refreshes the session's freshest existing row under the row's own cwd, home cwd, branch and window (the window id is taken from the caller only when the claimer is the session itself); a session that claims for itself with no row still gets a row at the caller's cwd and window; a session named by `--as` with no row gets none, and stderr says so (`docs/seat-roles.md`).
 - `packages/live-values`:
   - `stripHeredocBodies` and `heredocBodies` in `engine/lib/shell-command.mjs` are linear: a line of many heredoc openers no longer makes them quadratic or throws a `RangeError`.
   - The heredoc readers find heredocs where bash does: never inside quotes, a comment, arithmetic (`$((…))`, `$[…]`, an array subscript) or backticks, never at a `<<<word` herestring; the delimiter is the whole quote-removed word (`<<\TAG`, `<<E"OF"`); a body starts once the command line ends. `heredocBodies` says whether each delimiter is quoted.
